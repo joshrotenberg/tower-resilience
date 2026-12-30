@@ -6,11 +6,13 @@
 //! - **delay_modes**: Tests for latency mode vs parallel mode
 //! - **events**: Tests for event emission and listeners
 //! - **concurrency**: Tests for concurrent request handling
+//! - **primary_error**: Tests for a primary that fails in latency mode
 
 mod concurrency;
 mod delay_modes;
 mod events;
 mod integration;
+mod primary_error;
 
 use std::fmt;
 

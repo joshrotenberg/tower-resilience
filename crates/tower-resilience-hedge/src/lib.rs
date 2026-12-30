@@ -28,6 +28,11 @@
 //! Wait a specified duration before firing hedge requests. This is the default
 //! and most common mode - it only sends extra requests if the primary is slow.
 //!
+//! Hedging covers slow responses, not failed ones. If the primary fails, its
+//! error is returned without waiting for the delay and no further hedge is
+//! sent; hedges already in flight are still awaited and may succeed. Use a
+//! retry layer to recover from errors.
+//!
 //! ```rust,no_run
 //! use tower_resilience_hedge::HedgeLayer;
 //! use std::time::Duration;
@@ -388,7 +393,9 @@ where
         StartHedge,
     }
 
-    while !attempts.is_empty() || hedges_started + 1 < max_attempts {
+    // The primary stays in `attempts` until it completes, so the loop ends
+    // only when every attempt that was sent has failed.
+    while !attempts.is_empty() {
         let next = if let Some(delay) = delay_future.as_mut() {
             tokio::select! {
                 biased;
@@ -463,6 +470,10 @@ where
                     Err(error) => {
                         if attempt == 0 {
                             primary_error = Some(error);
+                            // Hedges cover a slow primary, not a failed one:
+                            // send no further hedge. Hedges already in
+                            // flight may still succeed.
+                            delay_future = None;
                         } else if first_hedge_error.is_none() {
                             first_hedge_error = Some(error);
                         }
@@ -524,14 +535,15 @@ where
     }
 
     // All attempts failed
+    let attempts_made = hedges_started + 1;
     config.listeners.emit(&HedgeEvent::AllFailed {
         name: config.name.clone(),
-        attempts: max_attempts,
+        attempts: attempts_made,
         timestamp: Instant::now(),
     });
 
     #[cfg(feature = "tracing")]
-    warn!(hedge = %label, attempts = max_attempts, "All hedge attempts failed");
+    warn!(hedge = %label, attempts = attempts_made, "All hedge attempts failed");
 
     #[cfg(feature = "metrics")]
     {
