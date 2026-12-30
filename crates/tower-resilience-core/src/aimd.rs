@@ -226,34 +226,40 @@ impl AimdController {
     pub fn record_success(&self) {
         let increase_by = self.config.increase_by;
         let max_limit = self.config.max_limit;
-        self.limit
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_add(increase_by).min(max_limit))
-            })
-            .expect("update closure always returns Some");
+        self.update_limit(|current| current.saturating_add(increase_by).min(max_limit));
     }
 
     /// Record a failure - decreases the limit multiplicatively.
     pub fn record_failure(&self) {
         let decrease_factor = self.config.decrease_factor;
         let min_limit = self.config.min_limit;
-        self.limit
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                let decreased = (current as f64 * decrease_factor) as usize;
-                Some(decreased.max(min_limit))
-            })
-            .expect("update closure always returns Some");
+        self.update_limit(|current| {
+            let decreased = (current as f64 * decrease_factor) as usize;
+            decreased.max(min_limit)
+        });
     }
 
     /// Record multiple successes at once.
     pub fn record_successes(&self, count: usize) {
         let increase = self.config.increase_by.saturating_mul(count);
         let max_limit = self.config.max_limit;
-        self.limit
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_add(increase).min(max_limit))
-            })
-            .expect("update closure always returns Some");
+        self.update_limit(|current| current.saturating_add(increase).min(max_limit));
+    }
+
+    /// Atomically replace the limit with `next(current)`.
+    fn update_limit(&self, next: impl Fn(usize) -> usize) {
+        let mut current = self.limit.load(Ordering::Relaxed);
+        loop {
+            match self.limit.compare_exchange_weak(
+                current,
+                next(current),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Reset the limit to its initial value.
