@@ -225,6 +225,11 @@ impl<C> CircuitBreakerConfigBuilder<C> {
     /// Only used when `sliding_window_type` is `TimeBased`.
     /// Calls older than this duration are excluded from failure rate calculation.
     ///
+    /// Calls are counted in 100 buckets that each cover 1% of the window, so
+    /// memory and per-call cost do not depend on the call rate. A call leaves
+    /// the window together with its bucket, up to 1% of the window later than
+    /// its exact age would.
+    ///
     /// Default: None (must be set for time-based windows)
     pub fn sliding_window_duration(mut self, duration: Duration) -> Self {
         self.sliding_window_duration = Some(duration);
