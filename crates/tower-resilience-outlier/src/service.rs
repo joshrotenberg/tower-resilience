@@ -5,6 +5,7 @@ use crate::detector::OutlierDetector;
 use crate::error::{OutlierDetectionError, OutlierDetectionServiceError};
 use pin_project_lite::pin_project;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::time::{Instant, Sleep};
@@ -27,7 +28,12 @@ pub struct OutlierDetectionService<S, C> {
     inner: S,
     config: OutlierDetectionConfig<C>,
     /// Timer for the end of the current ejection (backpressure mode only).
-    recovery: Option<Pin<Box<Sleep>>>,
+    ///
+    /// The timer holds no state a panic could leave half-updated: it is
+    /// reset or replaced before every use. Asserting unwind safety keeps the
+    /// service `UnwindSafe` whenever `S` and `C` are, as it was before the
+    /// timer was added.
+    recovery: AssertUnwindSafe<Option<Pin<Box<Sleep>>>>,
 }
 
 impl<S, C> OutlierDetectionService<S, C> {
@@ -36,7 +42,7 @@ impl<S, C> OutlierDetectionService<S, C> {
         Self {
             inner,
             config,
-            recovery: None,
+            recovery: AssertUnwindSafe(None),
         }
     }
 
@@ -71,7 +77,7 @@ impl<S: Clone, C: Clone> Clone for OutlierDetectionService<S, C> {
         Self {
             inner: self.inner.clone(),
             config: self.config.clone(),
-            recovery: None,
+            recovery: AssertUnwindSafe(None),
         }
     }
 }
@@ -96,7 +102,7 @@ where
                 .ejection_remaining(&self.config.instance_name)
             {
                 let deadline = Instant::now() + remaining;
-                let timer = match &mut self.recovery {
+                let timer = match &mut *self.recovery {
                     Some(timer) => {
                         timer.as_mut().reset(deadline);
                         timer
@@ -107,7 +113,7 @@ where
                     return Poll::Pending;
                 }
             }
-            self.recovery = None;
+            *self.recovery = None;
         }
 
         // Check inner service readiness
