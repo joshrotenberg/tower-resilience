@@ -30,6 +30,9 @@ pub enum SelectionStrategy {
     /// proportional to its weight. Over many requests the distribution
     /// converges to the configured weights, but short-term variance
     /// is possible -- especially at low traffic volumes.
+    ///
+    /// The generator starts from a fixed seed, so every router produces the
+    /// same sequence of picks on every run.
     Random,
 }
 
@@ -52,9 +55,13 @@ pub(crate) struct WeightedSelector {
 enum Progression {
     /// Current scores for classic smooth weighted round-robin.
     Deterministic(Mutex<Vec<i128>>),
-    /// Counter mixed into a deterministic pseudo-random sequence.
+    /// State of a SplitMix64 generator. The sequence is fixed, so runs are
+    /// reproducible.
     Random(AtomicU64),
 }
+
+/// SplitMix64 state increment (the 64-bit golden ratio).
+const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
 impl WeightedSelector {
     /// Creates a new selector from weights.
@@ -93,16 +100,19 @@ impl WeightedSelector {
     pub(crate) fn select(&self) -> usize {
         match self.progression.as_ref() {
             Progression::Deterministic(current_weights) => self.select_smooth(current_weights),
-            Progression::Random(counter) => {
-                // Simple LCG-based random: fast, no external dependency.
-                // We use the counter as seed state for reproducibility in tests
-                // when needed, but each call advances it.
-                let count = counter.fetch_add(1, Ordering::Relaxed);
-                // Mix bits using a simple hash to get pseudo-random distribution
-                let hash = count
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                self.bucket_for(hash % self.total_weight)
+            Progression::Random(state) => {
+                // SplitMix64: fast, lock-free, no external dependency. The
+                // state advances by a fixed step; the output function below
+                // makes successive values independent of each other.
+                let mut z = state
+                    .fetch_add(SPLITMIX_GAMMA, Ordering::Relaxed)
+                    .wrapping_add(SPLITMIX_GAMMA);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                // Scale to `0..total_weight` using the high bits.
+                let point = (u128::from(z) * u128::from(self.total_weight)) >> 64;
+                self.bucket_for(point as u64)
             }
         }
     }
@@ -200,10 +210,37 @@ mod tests {
     #[test]
     fn clones_share_random_progression() {
         let selector = WeightedSelector::new(&[1, 1, 1, 1], SelectionStrategy::Random);
+        let reference = WeightedSelector::new(&[1, 1, 1, 1], SelectionStrategy::Random);
 
-        let picks: Vec<usize> = (0..4).map(|_| selector.clone().select()).collect();
+        let picks: Vec<usize> = (0..32).map(|_| selector.clone().select()).collect();
+        let expected: Vec<usize> = (0..32).map(|_| reference.select()).collect();
 
-        assert_eq!(picks, vec![3, 0, 1, 2]);
+        // Clones continue one sequence instead of each restarting it.
+        assert_eq!(picks, expected);
+        assert!(picks.iter().any(|&pick| pick != picks[0]));
+    }
+
+    #[test]
+    fn random_is_not_an_arithmetic_progression() {
+        let selector = WeightedSelector::new(&[1, 1, 1, 1], SelectionStrategy::Random);
+
+        let picks: Vec<usize> = (0..1_000).map(|_| selector.select()).collect();
+
+        // A fixed step between picks never repeats a backend twice in a row.
+        let repeats = picks.windows(2).filter(|pair| pair[0] == pair[1]).count();
+        assert!(
+            (150..=350).contains(&repeats),
+            "expected ~250 immediate repeats, got {repeats}"
+        );
+
+        let mut counts = [0u32; 4];
+        for &pick in &picks {
+            counts[pick] += 1;
+        }
+        assert!(
+            counts.iter().all(|count| (200..=300).contains(count)),
+            "uneven distribution: {counts:?}"
+        );
     }
 
     #[test]
@@ -268,10 +305,10 @@ mod tests {
     #[test]
     fn random_counter_wraps_without_invalid_selection() {
         let selector = WeightedSelector::new(&[3, 1], SelectionStrategy::Random);
-        let Progression::Random(counter) = selector.progression.as_ref() else {
+        let Progression::Random(state) = selector.progression.as_ref() else {
             panic!("expected random progression");
         };
-        counter.store(u64::MAX, Ordering::Relaxed);
+        state.store(u64::MAX, Ordering::Relaxed);
 
         assert!(selector.select() < 2);
         assert!(selector.select() < 2);
