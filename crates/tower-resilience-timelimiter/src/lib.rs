@@ -256,21 +256,22 @@ where
                 timeout(timeout_duration, inner.call(req)).await.ok()
             } else {
                 // Non-cancelling behavior: spawn the future and let it continue on timeout
-                let (tx, rx) = tokio::sync::oneshot::channel();
-
-                tokio::spawn(async move {
-                    let result = inner.call(req).await;
-                    // Ignore send error - receiver may have been dropped on timeout
-                    let _ = tx.send(result);
-                });
+                let mut task = tokio::spawn(async move { inner.call(req).await });
 
                 tokio::select! {
-                    result = rx => {
-                        // Task completed - unwrap the channel result
-                        result.ok()
-                    }
+                    joined = &mut task => match joined {
+                        Ok(result) => Some(result),
+                        // A panic in the task is the caller's panic, as it
+                        // is when the future runs inline.
+                        Err(error) if error.is_panic() => {
+                            std::panic::resume_unwind(error.into_panic())
+                        }
+                        // The task was cancelled by a runtime shutdown.
+                        Err(_) => None,
+                    },
                     _ = tokio::time::sleep(timeout_duration) => {
-                        // Timeout fired, but the spawned task continues running
+                        // Timeout fired. Dropping the handle detaches the
+                        // task, which continues running.
                         None
                     }
                 }

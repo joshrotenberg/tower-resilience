@@ -7,11 +7,13 @@
 //! - **cancellation**: Tests for future cancellation behavior
 //! - **concurrency**: Tests for concurrent timeout handling
 //! - **config**: Tests for configuration validation
+//! - **panic**: Tests for panics in the inner service
 
 mod cancellation;
 mod concurrency;
 mod config;
 mod integration;
+mod panic;
 mod timeout_precision;
 
 use std::fmt;
