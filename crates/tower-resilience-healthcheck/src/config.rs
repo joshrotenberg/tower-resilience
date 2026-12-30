@@ -142,6 +142,8 @@ impl Default for HealthCheckConfigBuilder {
 impl HealthCheckConfigBuilder {
     /// Set the interval between health checks.
     ///
+    /// An interval shorter than 1 ms, including zero, is treated as 1 ms.
+    ///
     /// Default: 5 seconds
     pub fn interval(mut self, interval: Duration) -> Self {
         self.interval = Some(interval);

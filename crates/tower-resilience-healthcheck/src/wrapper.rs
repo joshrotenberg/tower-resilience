@@ -1,11 +1,51 @@
 //! Health check wrapper for managing multiple resources.
 
 use crate::{HealthCheckConfig, HealthCheckedContext, HealthChecker, HealthDetail, HealthStatus};
+use std::future::Future;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::task::Poll;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
+
+/// Shortest interval between check rounds. A shorter configured interval,
+/// including zero, is raised to this.
+const MIN_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Outcome of one check that did not produce a status.
+enum CheckFailure {
+    TimedOut(tokio::time::error::Elapsed),
+    Panicked,
+}
+
+/// Error passed to the check-failed callback when the checker panicked.
+#[cfg(feature = "tracing")]
+#[derive(Debug)]
+struct CheckPanicked;
+
+#[cfg(feature = "tracing")]
+impl std::fmt::Display for CheckPanicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("health check panicked")
+    }
+}
+
+#[cfg(feature = "tracing")]
+impl std::error::Error for CheckPanicked {}
+
+/// Runs a check, returning `None` if it panics.
+async fn catch_panic<F: Future>(check: F) -> Option<F::Output> {
+    let mut check = std::pin::pin!(check);
+    std::future::poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| check.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(Some),
+            Err(_) => Poll::Ready(None),
+        },
+    )
+    .await
+}
 
 /// Wrapper that manages multiple resources with health checking and automatic selection.
 ///
@@ -92,7 +132,7 @@ where
             // Initial delay
             tokio::time::sleep(config.initial_delay).await;
 
-            let mut interval = tokio::time::interval(config.interval);
+            let mut interval = tokio::time::interval(config.interval.max(MIN_INTERVAL));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
@@ -120,18 +160,32 @@ where
 
                     let handle = tokio::spawn(async move {
                         // Perform health check with timeout
-                        let check_result =
-                            tokio::time::timeout(timeout, checker_clone.check(&ctx_clone.context))
-                                .await;
+                        let check_result = match tokio::time::timeout(
+                            timeout,
+                            catch_panic(checker_clone.check(&ctx_clone.context)),
+                        )
+                        .await
+                        {
+                            Ok(Some(status)) => Ok(status),
+                            Ok(None) => Err(CheckFailure::Panicked),
+                            Err(elapsed) => Err(CheckFailure::TimedOut(elapsed)),
+                        };
 
                         let status = match check_result {
                             Ok(status) => status,
                             #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
-                            Err(timeout_err) => {
-                                // Timeout = unhealthy, invoke callback if registered
+                            Err(failure) => {
+                                // Timeout or panic = unhealthy, invoke callback if registered
                                 #[cfg(feature = "tracing")]
                                 if let Some(ref callback) = on_check_failed {
-                                    callback(&ctx_name, &timeout_err);
+                                    match &failure {
+                                        CheckFailure::TimedOut(elapsed) => {
+                                            callback(&ctx_name, elapsed)
+                                        }
+                                        CheckFailure::Panicked => {
+                                            callback(&ctx_name, &CheckPanicked)
+                                        }
+                                    }
                                 }
                                 HealthStatus::Unhealthy
                             }
@@ -340,6 +394,8 @@ where
     }
 
     /// Set the health check interval.
+    ///
+    /// An interval shorter than 1 ms, including zero, is treated as 1 ms.
     pub fn with_interval(mut self, interval: std::time::Duration) -> Self {
         self.config.interval = interval;
         self

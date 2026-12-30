@@ -437,3 +437,91 @@ async fn different_policies_produce_different_eviction_behavior() {
     assert_eq!(lfu_misses.load(Ordering::Relaxed), 4); // a, b, c, b
     assert_eq!(fifo_misses.load(Ordering::Relaxed), 4); // a, b, c, a
 }
+
+/// Time per call for the given keys, as the best of three rounds.
+async fn best_per_call_nanos<S>(service: &mut S, rounds: [std::ops::Range<u64>; 3]) -> f64
+where
+    S: Service<u64, Response = u64>,
+    S::Error: std::fmt::Debug,
+{
+    let mut best = f64::MAX;
+    for round in rounds {
+        let calls = (round.end - round.start) as f64;
+        let start = std::time::Instant::now();
+        for key in round {
+            service.ready().await.unwrap().call(key).await.unwrap();
+        }
+        best = best.min(start.elapsed().as_nanos() as f64 / calls);
+    }
+    best
+}
+
+/// Time per insert into a full LFU cache of the given capacity.
+async fn lfu_insert_when_full_nanos(capacity: u64) -> f64 {
+    let cache_layer = CacheLayer::builder()
+        .max_size(capacity as usize)
+        .eviction_policy(EvictionPolicy::Lfu)
+        .key_extractor(|req: &u64| *req)
+        .build()
+        .unwrap();
+    let mut service = cache_layer.layer(tower::service_fn(
+        |req: u64| async move { Ok::<_, ()>(req) },
+    ));
+
+    for key in 0..capacity {
+        service.ready().await.unwrap().call(key).await.unwrap();
+    }
+
+    // Every call is a new key, so each one evicts an entry.
+    let c = capacity;
+    best_per_call_nanos(
+        &mut service,
+        [c..c + 300, c + 300..c + 600, c + 600..c + 900],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn lfu_insert_when_full_does_not_scale_with_capacity() {
+    let small = lfu_insert_when_full_nanos(1_000).await;
+    let large = lfu_insert_when_full_nanos(100_000).await;
+
+    assert!(
+        large <= small * 5.0,
+        "LFU insert into a full cache: {large:.0} ns at capacity 100,000 vs {small:.0} ns at 1,000"
+    );
+}
+
+/// Time per lookup of an expired entry (which removes it) in a FIFO cache.
+async fn fifo_expired_removal_nanos(capacity: u64) -> f64 {
+    let cache_layer = CacheLayer::builder()
+        .max_size(capacity as usize)
+        .eviction_policy(EvictionPolicy::Fifo)
+        .ttl(Duration::from_millis(1))
+        .key_extractor(|req: &u64| *req)
+        .build()
+        .unwrap();
+    let mut service = cache_layer.layer(tower::service_fn(
+        |req: u64| async move { Ok::<_, ()>(req) },
+    ));
+
+    // Leave one slot free, so re-inserting never evicts.
+    for key in 0..capacity - 1 {
+        service.ready().await.unwrap().call(key).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    // Every call finds an expired entry, removes it and stores a fresh one.
+    best_per_call_nanos(&mut service, [0..300, 300..600, 600..900]).await
+}
+
+#[tokio::test]
+async fn fifo_removal_does_not_scale_with_capacity() {
+    let small = fifo_expired_removal_nanos(1_000).await;
+    let large = fifo_expired_removal_nanos(100_000).await;
+
+    assert!(
+        large <= small * 5.0,
+        "FIFO removal of an expired entry: {large:.0} ns at capacity 100,000 vs {small:.0} ns at 1,000"
+    );
+}

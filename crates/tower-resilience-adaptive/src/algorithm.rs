@@ -49,6 +49,14 @@ pub trait ConcurrencyAlgorithm: Send + Sync {
 /// - On failure/timeout: decrease limit by a factor
 ///
 /// The algorithm creates a "sawtooth" pattern as it probes for capacity.
+///
+/// When the load is known
+/// ([`record_success_with_load`](ConcurrencyAlgorithm::record_success_with_load),
+/// which the adaptive service uses), a success raises the limit only if at
+/// least half the limit is in flight, so the limit does not drift to its
+/// maximum while traffic is light.
+/// [`record_success`](ConcurrencyAlgorithm::record_success) carries no load
+/// and always raises it.
 pub struct Aimd {
     controller: AimdController,
     /// Latency threshold above which we consider the system congested.
@@ -61,8 +69,13 @@ impl Aimd {
     /// # Errors
     ///
     /// Returns [`AimdConfigError`] if `config` is invalid (see
-    /// [`AimdConfig::validate`](tower_resilience_core::aimd::AimdConfig::validate)).
+    /// [`AimdConfig::validate`](tower_resilience_core::aimd::AimdConfig::validate)),
+    /// or [`AimdConfigError::ZeroMinLimit`] if `min_limit` is zero: a limit of
+    /// zero admits no requests, so nothing could ever raise it again.
     pub fn new(config: AimdConfig, latency_threshold: Duration) -> Result<Self, AimdConfigError> {
+        if config.min_limit == 0 {
+            return Err(AimdConfigError::ZeroMinLimit);
+        }
         Ok(Self {
             controller: AimdController::new(config)?,
             latency_threshold,
@@ -81,6 +94,15 @@ impl ConcurrencyAlgorithm for Aimd {
             // High latency indicates congestion
             self.controller.record_failure();
         } else {
+            self.controller.record_success();
+        }
+    }
+
+    fn record_success_with_load(&self, latency: Duration, in_flight: usize) {
+        if latency > self.latency_threshold {
+            self.controller.record_failure();
+        } else if in_flight.saturating_mul(2) >= self.controller.limit() {
+            // A completion observes itself as in flight.
             self.controller.record_success();
         }
     }
@@ -137,7 +159,7 @@ impl AimdBuilder {
         self
     }
 
-    /// Set the minimum concurrency limit.
+    /// Set the minimum concurrency limit. Must be at least 1.
     pub fn min_limit(mut self, limit: usize) -> Self {
         self.min_limit = limit;
         self
@@ -174,7 +196,7 @@ impl AimdBuilder {
     /// # Errors
     ///
     /// Returns [`AimdConfigError`] if the configuration is invalid:
-    /// `min_limit` exceeds `max_limit`, `increase_by` is zero, or
+    /// `min_limit` is zero or exceeds `max_limit`, `increase_by` is zero, or
     /// `decrease_factor` is not finite or not in `[0.0, 1.0)`.
     pub fn build(self) -> Result<Aimd, AimdConfigError> {
         let config = AimdConfig::new()
@@ -195,6 +217,11 @@ impl AimdBuilder {
 /// the concurrency limit to maintain a target queue size.
 ///
 /// This is more stable than AIMD and avoids the sawtooth pattern.
+///
+/// The RTT baseline is the minimum over the most recent 500 to 1000 samples,
+/// not an all-time minimum, so a single unusually fast response or a lasting
+/// change in the backend's latency stops influencing the limit once it ages
+/// out. Samples with a latency of zero are ignored.
 pub struct Vegas {
     /// Current limit
     limit: AtomicUsize,
@@ -202,8 +229,12 @@ pub struct Vegas {
     min_limit: usize,
     /// Maximum limit
     max_limit: usize,
-    /// Minimum observed RTT (used as baseline)
+    /// Minimum observed RTT in the current baseline window
     min_rtt_nanos: AtomicU64,
+    /// Minimum observed RTT in the previous baseline window
+    prev_min_rtt_nanos: AtomicU64,
+    /// Samples per baseline window
+    baseline_window: usize,
     /// Alpha threshold - if queue estimate < alpha, increase
     alpha: usize,
     /// Beta threshold - if queue estimate > beta, decrease
@@ -223,8 +254,9 @@ impl Vegas {
     ///
     /// # Errors
     ///
-    /// Returns [`VegasConfigError::MinExceedsMax`] if `min_limit` is greater
-    /// than `max_limit`.
+    /// Returns [`VegasConfigError::ZeroMinLimit`] if `min_limit` is zero, or
+    /// [`VegasConfigError::MinExceedsMax`] if `min_limit` is greater than
+    /// `max_limit`.
     pub fn new(
         initial_limit: usize,
         min_limit: usize,
@@ -232,6 +264,9 @@ impl Vegas {
         alpha: usize,
         beta: usize,
     ) -> Result<Self, VegasConfigError> {
+        if min_limit == 0 {
+            return Err(VegasConfigError::ZeroMinLimit);
+        }
         if min_limit > max_limit {
             return Err(VegasConfigError::MinExceedsMax {
                 min_limit,
@@ -244,6 +279,8 @@ impl Vegas {
             min_limit,
             max_limit,
             min_rtt_nanos: AtomicU64::new(u64::MAX),
+            prev_min_rtt_nanos: AtomicU64::new(u64::MAX),
+            baseline_window: 500,
             alpha,
             beta,
             smoothing: 0.5,
@@ -260,6 +297,14 @@ impl Vegas {
 
     fn update_rtt(&self, rtt: Duration) {
         let rtt_nanos = rtt.as_nanos() as u64;
+
+        // Start a new baseline window every `baseline_window` samples, keeping
+        // the window that just ended so the baseline never rests on one sample.
+        let samples = self.sample_count.fetch_add(1, Ordering::Relaxed);
+        if samples > 0 && samples % self.baseline_window == 0 {
+            let finished = self.min_rtt_nanos.swap(u64::MAX, Ordering::Relaxed);
+            self.prev_min_rtt_nanos.store(finished, Ordering::Relaxed);
+        }
 
         // Update minimum RTT
         let mut current_min = self.min_rtt_nanos.load(Ordering::Relaxed);
@@ -285,8 +330,6 @@ impl Vegas {
         };
         self.smoothed_rtt_nanos
             .store(new_smoothed, Ordering::Relaxed);
-
-        self.sample_count.fetch_add(1, Ordering::Relaxed);
     }
 
     fn adjust_limit(&self) {
@@ -295,7 +338,10 @@ impl Vegas {
             return;
         }
 
-        let min_rtt = self.min_rtt_nanos.load(Ordering::Relaxed);
+        let min_rtt = self
+            .min_rtt_nanos
+            .load(Ordering::Relaxed)
+            .min(self.prev_min_rtt_nanos.load(Ordering::Relaxed));
         let smoothed_rtt = self.smoothed_rtt_nanos.load(Ordering::Relaxed);
 
         if min_rtt == u64::MAX || min_rtt == 0 || smoothed_rtt == 0 {
@@ -329,6 +375,11 @@ impl Vegas {
 
 impl ConcurrencyAlgorithm for Vegas {
     fn record_success(&self, latency: Duration) {
+        // A zero latency carries no timing information and cannot serve as a
+        // baseline.
+        if latency.is_zero() {
+            return;
+        }
         self.update_rtt(latency);
         self.adjust_limit();
     }
@@ -386,7 +437,7 @@ impl VegasBuilder {
         self
     }
 
-    /// Set the minimum concurrency limit.
+    /// Set the minimum concurrency limit. Must be at least 1.
     pub fn min_limit(mut self, limit: usize) -> Self {
         self.min_limit = limit;
         self
@@ -418,8 +469,9 @@ impl VegasBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`VegasConfigError::MinExceedsMax`] if `min_limit` is greater
-    /// than `max_limit`.
+    /// Returns [`VegasConfigError::ZeroMinLimit`] if `min_limit` is zero, or
+    /// [`VegasConfigError::MinExceedsMax`] if `min_limit` is greater than
+    /// `max_limit`.
     pub fn build(self) -> Result<Vegas, VegasConfigError> {
         Vegas::new(
             self.initial_limit,
@@ -444,6 +496,10 @@ pub enum VegasConfigError {
         /// Configured maximum limit.
         max_limit: usize,
     },
+    /// `min_limit` is zero. A limit of zero admits no requests, so nothing
+    /// could ever raise it again.
+    #[error("min_limit must be greater than zero")]
+    ZeroMinLimit,
 }
 
 /// Algorithm selection enum for the adaptive limiter.
@@ -467,7 +523,7 @@ impl ConcurrencyAlgorithm for Algorithm {
 
     fn record_success_with_load(&self, latency: Duration, in_flight: usize) {
         match self {
-            Algorithm::Aimd(a) => a.record_success(latency),
+            Algorithm::Aimd(a) => a.record_success_with_load(latency, in_flight),
             Algorithm::Vegas(v) => v.record_success(latency),
             Algorithm::Gradient2(g) => g.record_success_with_load(latency, in_flight),
         }
@@ -707,11 +763,11 @@ mod config_error_tests {
         assert!(result.is_ok());
     }
 
-    /// Table-driven: `min_limit` values at or below `max_limit` must all be
-    /// accepted.
+    /// Table-driven: non-zero `min_limit` values at or below `max_limit` must
+    /// all be accepted.
     #[test]
     fn vegas_valid_bounds_are_accepted() {
-        for (min, max) in [(1, 100), (10, 10), (0, 1)] {
+        for (min, max) in [(1, 100), (10, 10), (1, 1)] {
             let result = Vegas::builder().min_limit(min).max_limit(max).build();
             assert!(
                 result.is_ok(),

@@ -225,6 +225,11 @@ impl<C> CircuitBreakerConfigBuilder<C> {
     /// Only used when `sliding_window_type` is `TimeBased`.
     /// Calls older than this duration are excluded from failure rate calculation.
     ///
+    /// Calls are counted in 100 buckets that each cover 1% of the window, so
+    /// memory and per-call cost do not depend on the call rate. A call leaves
+    /// the window together with its bucket, up to 1% of the window later than
+    /// its exact age would.
+    ///
     /// Default: None (must be set for time-based windows)
     pub fn sliding_window_duration(mut self, duration: Duration) -> Self {
         self.sliding_window_duration = Some(duration);
@@ -240,6 +245,15 @@ impl<C> CircuitBreakerConfigBuilder<C> {
     }
 
     /// Sets the number of permitted calls in the half-open state.
+    ///
+    /// The circuit closes once this many probes have succeeded since it
+    /// became half-open, and re-opens on the first probe that fails. Must be
+    /// greater than zero; `build()` rejects `0`.
+    ///
+    /// A probe keeps its slot until it completes or its future is dropped.
+    /// There is no maximum time in half-open, so a probe that never finishes
+    /// keeps the circuit half-open. Put a timeout inside the circuit breaker
+    /// (for example a time limiter layer) if the inner service can hang.
     ///
     /// Default: 1
     pub fn permitted_calls_in_half_open(mut self, n: usize) -> Self {
@@ -871,6 +885,21 @@ impl<C> CircuitBreakerConfigBuilder<C> {
 
     /// Builds the configuration and returns a CircuitBreakerLayer.
     ///
+    /// # Warning: one circuit per `Layer::layer` call
+    ///
+    /// Each call to `Layer::layer` on the returned layer creates a service
+    /// with its own, fresh circuit. Clones of that service share the circuit,
+    /// but two services made by two `layer` calls do not. This matches
+    /// tower's own limit layers.
+    ///
+    /// Some frameworks apply a layer again for every request or connection
+    /// (axum's `Router::layer` can, depending on how the stack is composed).
+    /// With `build()` each of those requests then gets a new circuit that
+    /// has seen no failures, so the breaker never opens. Use
+    /// [`build_with_handle`](Self::build_with_handle) in that case: every
+    /// service its layer produces shares one circuit. The handle can be
+    /// dropped if it is not needed.
+    ///
     /// # Errors
     ///
     /// Returns [`CircuitBreakerConfigError`] if the configuration is invalid:
@@ -879,6 +908,7 @@ impl<C> CircuitBreakerConfigBuilder<C> {
     /// - `failure_rate_threshold` is not finite or not in `(0.0, 1.0]`
     /// - `slow_call_rate_threshold` is not finite or not in `(0.0, 1.0]`
     /// - `sliding_window_size` is zero
+    /// - `permitted_calls_in_half_open` is zero
     pub fn build(self) -> Result<crate::layer::CircuitBreakerLayer<C>, CircuitBreakerConfigError> {
         let config = self.into_config()?;
         Ok(crate::layer::CircuitBreakerLayer::new(config))
@@ -973,6 +1003,10 @@ impl<C> CircuitBreakerConfigBuilder<C> {
             return Err(CircuitBreakerConfigError::ZeroSlidingWindowSize);
         }
 
+        if self.permitted_calls_in_half_open == 0 {
+            return Err(CircuitBreakerConfigError::ZeroPermittedCallsInHalfOpen);
+        }
+
         Ok(CircuitBreakerConfig {
             failure_rate_threshold: self.failure_rate_threshold,
             sliding_window_type: self.sliding_window_type,
@@ -1017,6 +1051,10 @@ pub enum CircuitBreakerConfigError {
     /// `sliding_window_size` is zero, which can never accumulate any calls.
     #[error("sliding_window_size must be greater than zero")]
     ZeroSlidingWindowSize,
+    /// `permitted_calls_in_half_open` is zero, which would admit no probe
+    /// and leave the circuit unable to close once it has opened.
+    #[error("permitted_calls_in_half_open must be greater than zero")]
+    ZeroPermittedCallsInHalfOpen,
 }
 
 #[cfg(test)]
@@ -1031,6 +1069,17 @@ mod config_error_tests {
         assert_eq!(
             result.err().unwrap(),
             CircuitBreakerConfigError::ZeroSlidingWindowSize
+        );
+    }
+
+    #[test]
+    fn zero_permitted_calls_in_half_open_is_rejected() {
+        let result = CircuitBreakerConfigBuilder::<DefaultClassifier>::new()
+            .permitted_calls_in_half_open(0)
+            .build();
+        assert_eq!(
+            result.err().unwrap(),
+            CircuitBreakerConfigError::ZeroPermittedCallsInHalfOpen
         );
     }
 

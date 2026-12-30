@@ -20,6 +20,16 @@ fn positive_wait(duration: Duration) -> Duration {
     duration.max(MIN_WAIT)
 }
 
+/// Converts seconds to a `Duration`, saturating where
+/// `Duration::from_secs_f64` would panic.
+fn saturating_secs(seconds: f64) -> Duration {
+    Duration::try_from_secs_f64(seconds).unwrap_or(if seconds > 0.0 {
+        Duration::MAX
+    } else {
+        Duration::ZERO
+    })
+}
+
 /// Fixed window rate limiter state.
 ///
 /// Resets all permits at fixed interval boundaries.
@@ -68,6 +78,14 @@ impl FixedWindowState {
         self.period_start = now;
     }
 
+    /// Gives back a permit taken in the period that began at `period_start`.
+    fn release(&mut self, period_start: Instant) {
+        // A later period has already started with all of its permits.
+        if self.period_start == period_start {
+            self.available_permits = (self.available_permits + 1).min(self.limit_for_period);
+        }
+    }
+
     fn available_permits(&self) -> usize {
         self.available_permits
     }
@@ -114,14 +132,22 @@ impl SlidingLogState {
 
         // No capacity - calculate when the oldest request will expire
         if let Some(&oldest) = self.request_log.front() {
+            // An expiry beyond the representable range never arrives.
             let time_until_slot = oldest
                 .checked_add(self.window_duration)
                 .map(|expiry| expiry.saturating_duration_since(now))
-                .unwrap_or(Duration::ZERO);
+                .unwrap_or(Duration::MAX);
 
             AcquireDecision::Wait(positive_wait(time_until_slot))
         } else {
             unreachable!("a validated non-zero limit cannot have a full empty log")
+        }
+    }
+
+    /// Gives back the permit logged at `timestamp`, unless it has expired.
+    fn release(&mut self, timestamp: Instant) {
+        if let Some(index) = self.request_log.iter().rposition(|&t| t == timestamp) {
+            self.request_log.remove(index);
         }
     }
 
@@ -205,6 +231,16 @@ impl SlidingCounterState {
         }
     }
 
+    /// Gives back a permit counted in the bucket that began at `bucket_start`.
+    fn release(&mut self, bucket_start: Instant) {
+        if self.bucket_start == bucket_start {
+            self.current_count = self.current_count.saturating_sub(1);
+        } else if bucket_start.checked_add(self.bucket_duration) == Some(self.bucket_start) {
+            self.previous_count = self.previous_count.saturating_sub(1);
+        }
+        // Older buckets no longer count towards the window.
+    }
+
     fn estimate_wait_time(&self, current_ratio: f64) -> Duration {
         // We need weighted_count < limit
         // weighted = previous * (1 - ratio) + current
@@ -218,7 +254,7 @@ impl SlidingCounterState {
         if previous == 0.0 {
             // No previous bucket contribution, need to wait for bucket rotation
             let remaining = self.bucket_duration.as_secs_f64() * (1.0 - current_ratio);
-            return positive_wait(Duration::from_secs_f64(remaining));
+            return positive_wait(saturating_secs(remaining));
         }
 
         // Admission requires a strict `weighted < limit`. Solve for the point
@@ -232,11 +268,11 @@ impl SlidingCounterState {
         } else if target_ratio >= 1.0 {
             // Need to wait for bucket rotation
             let remaining = self.bucket_duration.as_secs_f64() * (1.0 - current_ratio);
-            positive_wait(Duration::from_secs_f64(remaining).saturating_add(MIN_WAIT))
+            positive_wait(saturating_secs(remaining).saturating_add(MIN_WAIT))
         } else {
             let wait_ratio = target_ratio - current_ratio;
             positive_wait(
-                Duration::from_secs_f64(wait_ratio * self.bucket_duration.as_secs_f64())
+                saturating_secs(wait_ratio * self.bucket_duration.as_secs_f64())
                     .saturating_add(MIN_WAIT),
             )
         }
@@ -268,6 +304,9 @@ struct TokenBucketState {
     refresh_period: Duration,
     capacity: usize,
     tokens: f64,
+    /// Tokens taken by `reserve` and not yet spent or given back. They still
+    /// occupy the bucket, so refills leave room for them.
+    reserved: usize,
     last_refill: Instant,
 }
 
@@ -282,6 +321,7 @@ impl TokenBucketState {
             refresh_period,
             capacity,
             tokens: capacity as f64,
+            reserved: 0,
             last_refill: Instant::now(),
         }
     }
@@ -297,7 +337,7 @@ impl TokenBucketState {
 
         let missing_tokens = 1.0 - self.tokens;
         let seconds_per_token = self.refresh_period.as_secs_f64() / self.limit_for_period as f64;
-        AcquireDecision::Wait(positive_wait(Duration::from_secs_f64(
+        AcquireDecision::Wait(positive_wait(saturating_secs(
             missing_tokens * seconds_per_token,
         )))
     }
@@ -310,8 +350,24 @@ impl TokenBucketState {
 
         let replenished = elapsed.as_secs_f64() * self.limit_for_period as f64
             / self.refresh_period.as_secs_f64();
-        self.tokens = (self.tokens + replenished).min(self.capacity as f64);
+        self.tokens = (self.tokens + replenished).min(self.free_capacity());
         self.last_refill = now;
+    }
+
+    /// Capacity left for tokens that nobody has reserved.
+    fn free_capacity(&self) -> f64 {
+        self.capacity.saturating_sub(self.reserved) as f64
+    }
+
+    /// Spends a reserved token.
+    fn commit(&mut self) {
+        self.reserved = self.reserved.saturating_sub(1);
+    }
+
+    /// Gives a reserved token back to the bucket.
+    fn release(&mut self) {
+        self.reserved = self.reserved.saturating_sub(1);
+        self.tokens = (self.tokens + 1.0).min(self.free_capacity());
     }
 
     fn available_permits(&self) -> usize {
@@ -319,7 +375,7 @@ impl TokenBucketState {
         let replenished = elapsed.as_secs_f64() * self.limit_for_period as f64
             / self.refresh_period.as_secs_f64();
         (self.tokens + replenished)
-            .min(self.capacity as f64)
+            .min(self.free_capacity())
             .floor() as usize
     }
 }
@@ -367,6 +423,47 @@ impl RateLimiterStateInner {
             Self::SlidingLog(state) => state.try_acquire(),
             Self::SlidingCounter(state) => state.try_acquire(),
             Self::TokenBucket(state) => state.try_acquire(),
+        }
+    }
+
+    /// Takes a permit that can still be given back.
+    ///
+    /// On success returns the marker that [`Self::release`] needs to find the
+    /// permit again.
+    fn try_reserve(&mut self) -> Result<Instant, Duration> {
+        if let AcquireDecision::Wait(wait_duration) = self.try_acquire() {
+            return Err(wait_duration);
+        }
+
+        Ok(match self {
+            Self::Fixed(state) => state.period_start,
+            Self::SlidingLog(state) => state
+                .request_log
+                .back()
+                .copied()
+                .unwrap_or_else(Instant::now),
+            Self::SlidingCounter(state) => state.bucket_start,
+            Self::TokenBucket(state) => {
+                state.reserved += 1;
+                state.last_refill
+            }
+        })
+    }
+
+    /// Spends a permit taken by [`Self::try_reserve`].
+    fn commit(&mut self) {
+        if let Self::TokenBucket(state) = self {
+            state.commit();
+        }
+    }
+
+    /// Gives back a permit taken by [`Self::try_reserve`].
+    fn release(&mut self, marker: Instant) {
+        match self {
+            Self::Fixed(state) => state.release(marker),
+            Self::SlidingLog(state) => state.release(marker),
+            Self::SlidingCounter(state) => state.release(marker),
+            Self::TokenBucket(state) => state.release(),
         }
     }
 
@@ -463,22 +560,52 @@ impl SharedRateLimiter {
         }
     }
 
-    /// Attempts to acquire a permit immediately without waiting or timeout.
+    /// Attempts to reserve a permit immediately without waiting or timeout.
     ///
-    /// Returns `Ok(())` if a permit was consumed, or `Err(wait_duration)` indicating
-    /// how long to wait before retrying.
-    pub(crate) fn try_acquire_now(&self) -> Result<(), Duration> {
-        let mut state = self.state.lock().unwrap();
-        match state.try_acquire() {
-            AcquireDecision::Acquired => Ok(()),
-            AcquireDecision::Wait(wait_duration) => Err(wait_duration),
-        }
+    /// Returns a [`Reservation`] holding the permit, or `Err(wait_duration)`
+    /// indicating how long to wait before retrying.
+    pub(crate) fn try_reserve(&self) -> Result<Reservation, Duration> {
+        let marker = self.state.lock().unwrap().try_reserve()?;
+        Ok(Reservation {
+            limiter: self.clone(),
+            marker: Some(marker),
+        })
     }
 
     /// Returns the current number of available permits.
     #[allow(dead_code)]
     pub(crate) fn available_permits(&self) -> usize {
         self.state.lock().unwrap().available_permits()
+    }
+}
+
+/// A permit held for a service that reported ready.
+///
+/// [`Reservation::commit`] spends the permit. Dropping the reservation gives
+/// the permit back to the limiter.
+#[derive(Debug)]
+pub(crate) struct Reservation {
+    limiter: SharedRateLimiter,
+    marker: Option<Instant>,
+}
+
+impl Reservation {
+    /// Spends the permit.
+    pub(crate) fn commit(mut self) {
+        if self.marker.take().is_some() {
+            self.limiter.state.lock().unwrap().commit();
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(marker) = self.marker.take() {
+            // Dropping must not panic, even if another thread poisoned the lock.
+            if let Ok(mut state) = self.limiter.state.lock() {
+                state.release(marker);
+            }
+        }
     }
 }
 
@@ -495,6 +622,15 @@ mod tests {
             AcquireDecision::Wait(duration) => duration,
             AcquireDecision::Acquired => panic!("expected the limiter to require a wait"),
         }
+    }
+
+    #[test]
+    fn saturating_secs_never_panics() {
+        assert_eq!(saturating_secs(1.5), Duration::from_millis(1500));
+        assert_eq!(saturating_secs(Duration::MAX.as_secs_f64()), Duration::MAX);
+        assert_eq!(saturating_secs(f64::INFINITY), Duration::MAX);
+        assert_eq!(saturating_secs(-1.0), Duration::ZERO);
+        assert_eq!(saturating_secs(f64::NAN), Duration::ZERO);
     }
 
     // ==================== Fixed Window Tests ====================
@@ -747,10 +883,10 @@ mod tests {
         assert!(wait_duration(state.try_acquire()) > Duration::ZERO);
     }
 
-    // ==================== try_acquire_now Tests ====================
+    // ==================== try_reserve Tests ====================
 
     #[test]
-    fn test_try_acquire_now_ok_when_available() {
+    fn test_try_reserve_ok_when_available() {
         let limiter = SharedRateLimiter::new(
             WindowType::Fixed,
             2,
@@ -758,12 +894,12 @@ mod tests {
             Duration::from_millis(100),
             None,
         );
-        assert!(limiter.try_acquire_now().is_ok());
+        limiter.try_reserve().unwrap().commit();
         assert_eq!(limiter.available_permits(), 1);
     }
 
     #[test]
-    fn test_try_acquire_now_err_when_exhausted() {
+    fn test_try_reserve_err_when_exhausted() {
         let limiter = SharedRateLimiter::new(
             WindowType::Fixed,
             1,
@@ -771,10 +907,32 @@ mod tests {
             Duration::from_millis(100),
             None,
         );
-        assert!(limiter.try_acquire_now().is_ok());
-        let result = limiter.try_acquire_now();
+        let held = limiter.try_reserve().unwrap();
+        let result = limiter.try_reserve();
         assert!(result.is_err());
         assert!(result.unwrap_err() > Duration::ZERO);
+
+        // A reservation that is dropped gives its permit back.
+        drop(held);
+        assert_eq!(limiter.available_permits(), 1);
+    }
+
+    #[test]
+    fn token_bucket_refill_leaves_room_for_reserved_tokens() {
+        let mut limiter =
+            RateLimiterStateInner::new(WindowType::Fixed, 2, Duration::from_secs(1), Some(0));
+        let marker = limiter.try_reserve().unwrap();
+
+        // Idle time cannot refill the slot the reserved token still occupies.
+        let RateLimiterStateInner::TokenBucket(state) = &mut limiter else {
+            unreachable!("a burst size selects the token bucket");
+        };
+        state.refill(state.last_refill + Duration::from_secs(10));
+        assert_eq!(state.tokens, 1.0);
+        assert_acquired(state.try_acquire());
+
+        limiter.release(marker);
+        assert_eq!(limiter.available_permits(), 1);
     }
 
     async fn contend(window_type: WindowType) -> Vec<Duration> {
@@ -955,7 +1113,7 @@ mod tests {
         assert!(waiting.await.unwrap_err().is_cancelled());
 
         sleep(Duration::from_secs(1)).await;
-        assert!(limiter.try_acquire_now().is_ok());
+        limiter.try_reserve().unwrap().commit();
         assert_eq!(limiter.available_permits(), 0);
     }
 

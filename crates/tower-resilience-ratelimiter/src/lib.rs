@@ -228,7 +228,7 @@ pub use events::RateLimiterEvent;
 pub use handle::RateLimiterHandle;
 pub use layer::RateLimiterLayer;
 
-use crate::limiter::SharedRateLimiter;
+use crate::limiter::{Reservation, SharedRateLimiter};
 use futures::future::BoxFuture;
 use futures::Future;
 use std::pin::Pin;
@@ -259,14 +259,18 @@ use tracing::{debug, warn};
 /// `service.ready().await`. This integrates with Tower's load balancing and buffer
 /// layers. In this mode, `RateLimiterServiceError::RateLimited` is never returned
 /// and `timeout_duration` is ignored.
+///
+/// A service that reports ready holds one permit until it is called, so other
+/// clones cannot take it. The permit is spent by `call()`. If the service is
+/// dropped without a call, the permit goes back to the limiter.
 pub struct RateLimiter<S> {
     inner: S,
     config: Arc<RateLimiterConfig>,
     limiter: SharedRateLimiter,
     /// Sleep future for backpressure mode wake-ups.
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// Whether a permit has been acquired in `poll_ready` (backpressure mode only).
-    permit_acquired: bool,
+    /// Permit reserved in `poll_ready` and spent by `call` (backpressure mode only).
+    reservation: Option<Reservation>,
 }
 
 impl<S> RateLimiter<S> {
@@ -297,7 +301,7 @@ impl<S> RateLimiter<S> {
             config,
             limiter,
             sleep: None,
-            permit_acquired: false,
+            reservation: None,
         }
     }
 
@@ -324,7 +328,7 @@ impl<S> RateLimiter<S> {
             config,
             limiter,
             sleep: None,
-            permit_acquired: false,
+            reservation: None,
         }
     }
 
@@ -354,7 +358,7 @@ where
             config: Arc::clone(&self.config),
             limiter: self.limiter.clone(),
             sleep: None,
-            permit_acquired: false,
+            reservation: None,
         }
     }
 }
@@ -382,8 +386,8 @@ where
             return Poll::Ready(Ok(()));
         }
 
-        // Backpressure mode: acquire permit in poll_ready
-        if self.permit_acquired {
+        // Backpressure mode: reserve a permit in poll_ready
+        if self.reservation.is_some() {
             return Poll::Ready(Ok(()));
         }
 
@@ -398,9 +402,9 @@ where
             }
         }
 
-        match self.limiter.try_acquire_now() {
-            Ok(()) => {
-                self.permit_acquired = true;
+        match self.limiter.try_reserve() {
+            Ok(reservation) => {
+                self.reservation = Some(reservation);
                 Poll::Ready(Ok(()))
             }
             Err(wait_duration) => {
@@ -415,9 +419,9 @@ where
     }
 
     fn call(&mut self, req: Req) -> Self::Future {
-        if self.permit_acquired {
-            // Backpressure mode: permit already acquired in poll_ready
-            self.permit_acquired = false;
+        if let Some(reservation) = self.reservation.take() {
+            // Backpressure mode: spend the permit reserved in poll_ready
+            reservation.commit();
             let config = Arc::clone(&self.config);
             let clone = self.inner.clone();
             let mut inner = std::mem::replace(&mut self.inner, clone);

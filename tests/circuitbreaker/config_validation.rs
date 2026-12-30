@@ -283,37 +283,28 @@ async fn zero_wait_duration() {
     ); // Fails and reopens
 }
 
-/// Test edge case: permitted calls in half-open = 0
-#[tokio::test]
-async fn zero_permitted_calls_half_open() {
-    let service = tower::service_fn(|_req: ()| async { Err::<(), _>("error") });
-
-    let layer = CircuitBreakerLayer::builder()
+/// Zero permitted calls in half-open would leave the circuit unable to ever
+/// close again, so the builder rejects it.
+#[test]
+fn zero_permitted_calls_half_open_is_rejected() {
+    let result = CircuitBreakerLayer::builder()
         .failure_rate_threshold(0.5)
         .sliding_window_size(5)
         .minimum_number_of_calls(3)
         .wait_duration_in_open(Duration::from_millis(50))
-        .permitted_calls_in_half_open(0) // Weird but valid
+        .permitted_calls_in_half_open(0)
         .name("zero-permitted")
-        .build()
-        .unwrap();
+        .build();
 
-    let mut cb = layer.layer(service);
-
-    // Trip circuit
-    for _ in 0..5 {
-        let _ = cb.call(()).await;
-    }
     assert_eq!(
-        cb.state().await,
-        tower_resilience_circuitbreaker::CircuitState::Open
+        result.err(),
+        Some(CircuitBreakerConfigError::ZeroPermittedCallsInHalfOpen)
     );
 
-    // Wait for half-open
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Should transition but reject immediately
-    let _ = cb.call(()).await;
+    let with_handle = CircuitBreakerLayer::builder()
+        .permitted_calls_in_half_open(0)
+        .build_with_handle();
+    assert!(with_handle.is_err());
 }
 
 /// Test time-based window without duration set: rejected at construction

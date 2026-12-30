@@ -422,11 +422,49 @@ enum CircuitGate {
     Reject,
 }
 
+/// What a backpressure waiter is parked on: a retry timer and, when the
+/// circuit could be inspected, its next state transition.
+struct GateWait {
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+    transition: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
+}
+
+impl GateWait {
+    /// Waits for `wait` only.
+    fn timer(wait: std::time::Duration) -> Self {
+        Self {
+            sleep: Box::pin(tokio::time::sleep(wait)),
+            transition: None,
+        }
+    }
+
+    /// Waits for `wait` or the next state transition of `circuit`,
+    /// whichever comes first.
+    fn timer_or_transition(wait: std::time::Duration, circuit: &Circuit) -> Self {
+        let mut transitions = circuit.subscribe_transitions();
+        Self {
+            sleep: Box::pin(tokio::time::sleep(wait)),
+            transition: Some(Box::pin(async move {
+                let _ = transitions.changed().await;
+            })),
+        }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(transition) = self.transition.as_mut() {
+            if transition.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+        }
+        self.sleep.as_mut().poll(cx)
+    }
+}
+
 fn poll_circuit_gate<C>(
     circuit: &Arc<Mutex<Circuit>>,
     state_atomic: &std::sync::atomic::AtomicU8,
     config: &CircuitBreakerConfig<C>,
-    sleep: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    sleep: &mut Option<GateWait>,
     cx: &mut Context<'_>,
 ) -> Poll<CircuitGate> {
     // Closed is the hot path. The atomic state is updated with Release before
@@ -439,8 +477,8 @@ fn poll_circuit_gate<C>(
         return Poll::Ready(CircuitGate::PollInner);
     }
 
-    if let Some(pending_sleep) = sleep.as_mut() {
-        match pending_sleep.as_mut().poll(cx) {
+    if let Some(pending_wait) = sleep.as_mut() {
+        match pending_wait.poll(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(()) => *sleep = None,
         }
@@ -449,8 +487,8 @@ fn poll_circuit_gate<C>(
     let circuit = match circuit.try_lock() {
         Ok(guard) => guard,
         Err(_) => {
-            let mut retry = Box::pin(tokio::time::sleep(std::time::Duration::from_millis(1)));
-            let _ = retry.as_mut().poll(cx);
+            let mut retry = GateWait::timer(std::time::Duration::from_millis(1));
+            let _ = retry.poll(cx);
             *sleep = Some(retry);
             return Poll::Pending;
         }
@@ -460,8 +498,12 @@ fn poll_circuit_gate<C>(
         Ok(()) => Poll::Ready(CircuitGate::PollInner),
         Err(_) if !config.backpressure => Poll::Ready(CircuitGate::Reject),
         Err(wait) => {
-            let mut retry = Box::pin(tokio::time::sleep(wait));
-            let _ = retry.as_mut().poll(cx);
+            // Subscribing while the circuit is locked means no transition
+            // can slip in between the check above and the registration.
+            let mut retry = GateWait::timer_or_transition(wait, &circuit);
+            if retry.poll(cx).is_ready() {
+                cx.waker().wake_by_ref();
+            }
             *sleep = Some(retry);
             Poll::Pending
         }
@@ -539,7 +581,7 @@ pub struct CircuitBreaker<S, C> {
     state_atomic: Arc<std::sync::atomic::AtomicU8>,
     pub(crate) config: Arc<CircuitBreakerConfig<C>>,
     /// Sleep future for backpressure mode wake-ups.
-    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    sleep: Option<GateWait>,
     /// A readiness grant that is reserved for immediate open-circuit rejection.
     reject_next_call: bool,
 }
@@ -791,15 +833,15 @@ where
                 );
             }
 
-            let (permitted, half_open_permit) = if reject_without_inner {
+            let (permitted, half_open_permit, generation) = if reject_without_inner {
                 let circuit = circuit.lock().await;
                 circuit.record_rejection(&config);
-                (false, None)
+                (false, None, 0)
             } else {
                 let mut circuit = circuit.lock().await;
                 match circuit.try_acquire(&config) {
-                    Admission::Admitted(permit) => (true, permit),
-                    Admission::Rejected => (false, None),
+                    Admission::Admitted { permit, generation } => (true, permit, generation),
+                    Admission::Rejected => (false, None, 0),
                 }
             };
 
@@ -829,16 +871,14 @@ where
             let result = inner.call(req).await;
             let duration = start.elapsed();
 
+            // A result from a call admitted before the last state change is
+            // stale and does not drive a transition; see `record_outcome`.
+            let is_failure = config.failure_classifier.classify(&result);
             let mut circuit = circuit.lock().await;
-            if config.failure_classifier.classify(&result) {
-                circuit.record_failure(&config, duration);
-            } else {
-                circuit.record_success(&config, duration);
-            }
+            circuit.record_outcome(&config, generation, is_failure, duration);
             drop(circuit);
 
-            // The probe's outcome is now recorded via `success_count` /
-            // `failure_count`. Permanently consume its half-open
+            // The probe's outcome is now recorded. Permanently consume its half-open
             // reservation so the slot cannot also be returned to the pool.
             // If this future is dropped before reaching this point
             // (cancellation), `half_open_permit` -- still `Some` -- drops
@@ -867,7 +907,7 @@ pub struct CircuitBreakerWithFallback<S, C, Req, Res, Err> {
     fallback: SharedFallback<Req, Res, Err>,
     _phantom: std::marker::PhantomData<(Req, Res, Err)>,
     /// Sleep future for backpressure mode wake-ups.
-    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    sleep: Option<GateWait>,
     /// A readiness grant that is reserved for immediate fallback execution.
     reject_next_call: bool,
 }
@@ -1023,15 +1063,15 @@ where
                 );
             }
 
-            let (permitted, half_open_permit) = if reject_without_inner {
+            let (permitted, half_open_permit, generation) = if reject_without_inner {
                 let circuit = circuit.lock().await;
                 circuit.record_rejection(&config);
-                (false, None)
+                (false, None, 0)
             } else {
                 let mut circuit = circuit.lock().await;
                 match circuit.try_acquire(&config) {
-                    Admission::Admitted(permit) => (true, permit),
-                    Admission::Rejected => (false, None),
+                    Admission::Admitted { permit, generation } => (true, permit, generation),
+                    Admission::Rejected => (false, None, 0),
                 }
             };
 
@@ -1067,12 +1107,11 @@ where
             let result = inner.call(req).await;
             let duration = start.elapsed();
 
+            // A result from a call admitted before the last state change is
+            // stale and does not drive a transition; see `record_outcome`.
+            let is_failure = config.failure_classifier.classify(&result);
             let mut circuit = circuit.lock().await;
-            if config.failure_classifier.classify(&result) {
-                circuit.record_failure(&config, duration);
-            } else {
-                circuit.record_success(&config, duration);
-            }
+            circuit.record_outcome(&config, generation, is_failure, duration);
             drop(circuit);
 
             // See `CircuitBreaker::call` for why this permanently consumes

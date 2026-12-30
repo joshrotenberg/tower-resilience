@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tower_service::Service;
 
 #[cfg(feature = "metrics")]
@@ -28,6 +28,9 @@ pub enum CoalesceError<E> {
     /// The underlying service returned an error.
     Service(E),
     /// The leader request was cancelled and no result is available.
+    ///
+    /// Every request waiting on that leader gets this error; no waiter takes
+    /// over the call.
     LeaderCancelled,
     /// Failed to receive the result from the leader.
     RecvError,
@@ -55,10 +58,21 @@ impl<E: Clone> Clone for CoalesceError<E> {
     }
 }
 
+/// An in-flight request for one key.
+struct Flight<Res, E> {
+    /// Broadcast sender for the result.
+    sender: broadcast::Sender<Result<Res, E>>,
+    /// One handle per waiter. Dropping them wakes the waiters.
+    wakers: Vec<oneshot::Sender<()>>,
+}
+
+/// A waiter's view of the leader's request.
+type Joined<Res, E> = (broadcast::Receiver<Result<Res, E>>, oneshot::Receiver<()>);
+
 /// Shared state for tracking in-flight requests.
 struct InFlight<K, Res, E> {
-    /// Map from key to broadcast sender for that key's result.
-    requests: Mutex<HashMap<K, broadcast::Sender<Result<Res, E>>>>,
+    /// Map from key to the in-flight request for that key.
+    requests: Mutex<HashMap<K, Flight<Res, E>>>,
 }
 
 impl<K, Res, E> InFlight<K, Res, E>
@@ -74,34 +88,49 @@ where
     }
 
     /// Try to become the leader for a key. Returns None if we're the leader,
-    /// or Some(receiver) if another request is already in flight.
-    fn try_join(&self, key: K) -> Option<broadcast::Receiver<Result<Res, E>>> {
+    /// or Some((receiver, wake)) if another request is already in flight.
+    fn try_join(&self, key: K) -> Option<Joined<Res, E>> {
         let mut requests = self.requests.lock();
-        if let Some(sender) = requests.get(&key) {
+        if let Some(flight) = requests.get_mut(&key) {
             // Another request is in flight, subscribe to its result
-            Some(sender.subscribe())
+            let (wake_tx, wake_rx) = oneshot::channel();
+            flight.wakers.push(wake_tx);
+            Some((flight.sender.subscribe(), wake_rx))
         } else {
             // We're the leader, create a new broadcast channel
             // Use a capacity of 1 since we only send one result
-            let (tx, _rx) = broadcast::channel(1);
-            requests.insert(key, tx);
+            let (sender, _rx) = broadcast::channel(1);
+            requests.insert(
+                key,
+                Flight {
+                    sender,
+                    wakers: Vec::new(),
+                },
+            );
             None
         }
     }
 
     /// Complete a request and notify all waiters.
     fn complete(&self, key: &K, result: Result<Res, E>) {
-        let mut requests = self.requests.lock();
-        if let Some(sender) = requests.remove(key) {
+        let flight = self.requests.lock().remove(key);
+        if let Some(Flight { sender, wakers }) = flight {
             // Send result to all waiters (ignore errors if no receivers)
             let _ = sender.send(result);
+            // Wake the waiters only once the result is there to be read
+            drop(sender);
+            drop(wakers);
         }
     }
 
     /// Remove a key without sending a result (for cancellation).
     fn cancel(&self, key: &K) {
-        let mut requests = self.requests.lock();
-        requests.remove(key);
+        let flight = self.requests.lock().remove(key);
+        if let Some(Flight { sender, wakers }) = flight {
+            // Close the channel before waking the waiters
+            drop(sender);
+            drop(wakers);
+        }
     }
 }
 
@@ -205,7 +234,7 @@ where
         let name = self.config.name.as_deref().unwrap_or("<unnamed>");
 
         // Check if there's already an in-flight request for this key
-        if let Some(receiver) = self.in_flight.try_join(key.clone()) {
+        if let Some((receiver, wake)) = self.in_flight.try_join(key.clone()) {
             // Wait for the leader's result
             #[cfg(feature = "metrics")]
             {
@@ -215,7 +244,11 @@ where
             #[cfg(feature = "tracing")]
             debug!(coalesce = %name, "Request coalesced as waiter");
 
-            CoalesceFuture::Waiting { receiver }
+            // The inner service is not called. Swap in a fresh clone so
+            // whatever `poll_ready` reserved on it is released.
+            self.inner = self.inner.clone();
+
+            CoalesceFuture::Waiting { receiver, wake }
         } else {
             // We're the leader, execute the request
             #[cfg(feature = "metrics")]
@@ -257,6 +290,9 @@ where
     /// We're waiting for another request's result.
     Waiting {
         receiver: broadcast::Receiver<Result<S::Response, S::Error>>,
+        /// Resolves when the leader has finished or was dropped.
+        #[doc(hidden)]
+        wake: oneshot::Receiver<()>,
     },
 }
 
@@ -270,7 +306,9 @@ where
     type Output = Result<S::Response, CoalesceError<S::Error>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: We only access the inner fields, not moving anything
+        // SAFETY: no field is structurally pinned. The leader's future is
+        // boxed and pinned on its own, and the other fields are never handed
+        // out as pinned references.
         let this = unsafe { self.get_unchecked_mut() };
 
         match this {
@@ -294,15 +332,22 @@ where
                     Poll::Pending => Poll::Pending,
                 }
             }
-            CoalesceFuture::Waiting { receiver } => {
+            CoalesceFuture::Waiting { receiver, wake } => {
                 // Try to receive the result
                 match receiver.try_recv() {
                     Ok(result) => Poll::Ready(result.map_err(CoalesceError::Service)),
                     Err(broadcast::error::TryRecvError::Empty) => {
-                        // Not ready yet, register for wakeup
-                        // We need to poll the receiver properly
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
+                        // Not ready yet, wait for the leader to finish or go away
+                        if Pin::new(wake).poll(cx).is_pending() {
+                            return Poll::Pending;
+                        }
+                        match receiver.try_recv() {
+                            Ok(result) => Poll::Ready(result.map_err(CoalesceError::Service)),
+                            Err(broadcast::error::TryRecvError::Closed) => {
+                                Poll::Ready(Err(CoalesceError::LeaderCancelled))
+                            }
+                            Err(_) => Poll::Ready(Err(CoalesceError::RecvError)),
+                        }
                     }
                     Err(broadcast::error::TryRecvError::Closed) => {
                         // Leader was cancelled or dropped without sending

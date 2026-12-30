@@ -48,7 +48,8 @@ use std::future::Future;
 pub trait HealthChecker<T>: Send + Sync {
     /// Check the health of the given resource.
     ///
-    /// Returns `HealthStatus` indicating the current state.
+    /// Returns `HealthStatus` indicating the current state. A check that
+    /// panics or times out counts as [`HealthStatus::Unhealthy`].
     fn check(&self, resource: &T) -> impl Future<Output = HealthStatus> + Send;
 }
 

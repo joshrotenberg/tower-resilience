@@ -2,7 +2,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
-    task::{Context, Poll},
+    task::{Context, Poll, Wake, Waker},
 };
 
 use tower::Service;
@@ -179,6 +179,7 @@ where
     generation: u64,
     factory_attempts: u32,
     phase: ConnectionPhase<M::Future, M::Response>,
+    waiters: Arc<Waiters>,
 }
 
 impl<M, Target> Shared<M, Target>
@@ -192,7 +193,51 @@ where
             generation: 0,
             factory_attempts: 0,
             phase: ConnectionPhase::Idle,
+            waiters: Arc::new(Waiters::default()),
         }
+    }
+}
+
+/// Tasks waiting for the shared connection.
+///
+/// The factory, the backoff sleep and the connect future are shared by every
+/// clone, and each keeps only the waker of its most recent poll. They are
+/// polled with this set as the waker so that progress wakes every waiting
+/// task, not just the last one to poll.
+#[derive(Default)]
+struct Waiters {
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl Waiters {
+    fn register(&self, waker: &Waker) {
+        let mut wakers = self.lock();
+        if !wakers.iter().any(|registered| registered.will_wake(waker)) {
+            wakers.push(waker.clone());
+        }
+    }
+
+    fn wake_all(&self) {
+        let wakers = std::mem::take(&mut *self.lock());
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Waker>> {
+        self.wakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Wake for Waiters {
+    fn wake(self: Arc<Self>) {
+        self.wake_all();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wake_all();
     }
 }
 
@@ -388,6 +433,45 @@ where
 {
     let mut shared = lock(shared);
 
+    if let ConnectionPhase::Connected(service) = &shared.phase {
+        return Poll::Ready(Ok((shared.generation, service.clone())));
+    }
+
+    // Register before polling the shared futures, so a wake-up that arrives
+    // between that poll and this function returning is not missed. Any
+    // outcome other than `Pending` is progress and clears the registration.
+    let waiters = Arc::clone(&shared.waiters);
+    waiters.register(cx.waker());
+    let shared_waker = Waker::from(Arc::clone(&waiters));
+    let mut shared_cx = Context::from_waker(&shared_waker);
+
+    let mut progressed = false;
+    let result = drive_connection(&mut shared, config, state, &mut shared_cx, &mut progressed);
+    drop(shared);
+
+    // The other waiters saw the previous phase. Whatever replaced it may not
+    // have been polled yet, so they must poll again to stay registered.
+    if progressed {
+        waiters.wake_all();
+    }
+
+    result
+}
+
+fn drive_connection<M, Target, Request>(
+    shared: &mut Shared<M, Target>,
+    config: &ReconnectConfig,
+    state: &ReconnectState,
+    cx: &mut Context<'_>,
+    progressed: &mut bool,
+) -> ConnectionPoll<M, Target, Request>
+where
+    M: Service<Target>,
+    M::Response: Service<Request> + Clone,
+    M::Error: std::error::Error + Send + Sync + 'static,
+    <M::Response as Service<Request>>::Error: std::error::Error + Send + Sync + 'static,
+    Target: Clone,
+{
     loop {
         let generation = shared.generation;
         match &mut shared.phase {
@@ -397,11 +481,13 @@ where
                     let target = shared.target.clone();
                     let future = shared.factory.call(target);
                     shared.phase = ConnectionPhase::Connecting(Box::pin(future));
+                    *progressed = true;
                     mark_reconnecting(config, state, None);
                     continue;
                 }
                 Poll::Ready(Err(error)) => {
-                    if !schedule_factory_retry(&mut shared, config, state) {
+                    *progressed = true;
+                    if !schedule_factory_retry(shared, config, state) {
                         return Poll::Ready(Err(ReconnectError::FactoryError(error)));
                     }
                     if exceeded(config.max_attempts, shared.factory_attempts) {
@@ -414,7 +500,10 @@ where
             },
             ConnectionPhase::Sleeping(sleep) => match sleep.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => shared.phase = ConnectionPhase::Idle,
+                Poll::Ready(()) => {
+                    shared.phase = ConnectionPhase::Idle;
+                    *progressed = true;
+                }
             },
             ConnectionPhase::Connecting(future) => match future.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -422,10 +511,12 @@ where
                     shared.generation = shared.generation.wrapping_add(1);
                     shared.factory_attempts = 0;
                     shared.phase = ConnectionPhase::Connected(service);
+                    *progressed = true;
                     mark_connected(config, state);
                 }
                 Poll::Ready(Err(error)) => {
-                    if !schedule_factory_retry(&mut shared, config, state) {
+                    *progressed = true;
+                    if !schedule_factory_retry(shared, config, state) {
                         return Poll::Ready(Err(ReconnectError::FactoryError(error)));
                     }
                     if exceeded(config.max_attempts, shared.factory_attempts) {
@@ -591,6 +682,7 @@ fn notify_state_change(
             "to" => format!("{current:?}")
         )
         .increment(1);
+        gauge!("reconnect_state", "state" => format!("{previous:?}")).set(0.0);
         gauge!("reconnect_state", "state" => format!("{current:?}")).set(1.0);
     }
 
@@ -754,5 +846,103 @@ mod tests {
             transition_recorded,
             "expected a reconnect_transitions_total{{to=\"Connected\"}} entry"
         );
+    }
+
+    #[test]
+    fn state_gauge_clears_previous_state_on_change() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        // Disconnected -> Reconnecting -> Disconnected -> Reconnecting -> Connected.
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let factory_calls = Arc::new(AtomicUsize::new(0));
+                let factory = service_fn(move |(): ()| {
+                    let attempt = factory_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    async move {
+                        if attempt < 2 {
+                            Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                "factory unavailable",
+                            ))
+                        } else {
+                            Ok(Connection { ready: false })
+                        }
+                    }
+                });
+
+                let config = ReconnectConfig::builder()
+                    .policy(ReconnectPolicy::fixed(Duration::from_millis(1)))
+                    .max_attempts(3)
+                    .build();
+                let mut service = ReconnectLayer::new(config).layer(factory);
+
+                service.ready().await.unwrap().call(()).await.unwrap();
+            });
+        });
+
+        let mut states: Vec<(String, f64)> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, _)| key.key().name() == "reconnect_state")
+            .map(|(key, _, _, value)| {
+                let state = key
+                    .key()
+                    .labels()
+                    .find(|label| label.key() == "state")
+                    .map(|label| label.value().to_string())
+                    .unwrap();
+                let DebugValue::Gauge(value) = value else {
+                    panic!("reconnect_state should be a gauge");
+                };
+                (state, value.into_inner())
+            })
+            .collect();
+        states.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            states,
+            vec![
+                ("Connected".to_string(), 1.0),
+                ("Disconnected".to_string(), 0.0),
+                ("Reconnecting".to_string(), 0.0),
+            ],
+            "only the current state may report 1"
+        );
+    }
+}
+
+#[cfg(test)]
+mod waiter_tests {
+    use super::*;
+    use crate::{ReconnectConfig, ReconnectLayer};
+    use std::convert::Infallible;
+    use tower::{service_fn, Layer, ServiceExt};
+
+    #[tokio::test]
+    async fn healthy_connection_keeps_no_waiters() {
+        let factory = service_fn(|(): ()| async {
+            Ok::<_, Infallible>(service_fn(|request: u32| async move {
+                Ok::<_, std::io::Error>(request)
+            }))
+        });
+        let mut service = ReconnectLayer::new(ReconnectConfig::default()).layer(factory);
+        service.ready().await.unwrap();
+
+        for request in 0..32 {
+            let mut service = service.clone();
+            tokio::spawn(async move { service.ready().await?.call(request).await })
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        let waiters = Arc::clone(&lock(&service.shared).waiters);
+        assert!(waiters.lock().is_empty());
     }
 }

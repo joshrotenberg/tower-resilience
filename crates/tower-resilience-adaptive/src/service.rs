@@ -398,9 +398,10 @@ mod tests {
         let service = tower::service_fn(|req: i32| async move { Ok::<_, &str>(req * 2) });
 
         // A fast, well-under-threshold success grows the AIMD limit by
-        // `increase_by` (1 by default), guaranteeing a limit-change event.
+        // `increase_by` (1 by default) when at least half the limit is in
+        // flight, guaranteeing a limit-change event.
         let algorithm = Aimd::builder()
-            .initial_limit(10)
+            .initial_limit(2)
             .increase_by(1)
             .latency_threshold(Duration::from_secs(1))
             .build()
@@ -410,7 +411,7 @@ mod tests {
         use tower::ServiceExt;
         let response = service.ready().await.unwrap().call(21).await.unwrap();
         assert_eq!(response, 42);
-        assert_eq!(service.limit(), 11);
+        assert_eq!(service.limit(), 3);
 
         let snapshot = RECORDER.snapshotter().snapshot().into_vec();
 

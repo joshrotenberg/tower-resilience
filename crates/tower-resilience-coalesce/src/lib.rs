@@ -11,6 +11,13 @@
 //! 3. All waiting requests receive a clone of the result
 //! 4. Errors are also propagated to all waiters
 //!
+//! # Cancellation
+//!
+//! If the first request's future is dropped before it completes (client
+//! disconnect, outer timeout, losing a hedge), every request waiting on it
+//! fails with [`CoalesceError::LeaderCancelled`]. No waiter takes over the
+//! call; the next request for that key starts a new one.
+//!
 //! # Example
 //!
 //! ```rust

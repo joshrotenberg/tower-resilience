@@ -101,6 +101,41 @@ async fn random_converges_to_weights() {
 }
 
 #[tokio::test]
+async fn random_is_not_an_arithmetic_progression() {
+    let mut router = WeightedRouter::builder()
+        .route(counting_svc(Arc::new(AtomicUsize::new(0)), "a"), 1)
+        .route(counting_svc(Arc::new(AtomicUsize::new(0)), "b"), 1)
+        .random()
+        .build();
+
+    let total = 10_000;
+    let mut picks = Vec::with_capacity(total);
+    for _ in 0..total {
+        let resp = router.ready().await.unwrap().call("x".into()).await;
+        picks.push(resp.unwrap().starts_with("a:"));
+    }
+
+    // Independent picks produce runs; a fixed-step sequence alternates.
+    let longest_run = picks
+        .chunk_by(|x, y| x == y)
+        .map(<[bool]>::len)
+        .max()
+        .unwrap();
+    assert!(
+        longest_run >= 3,
+        "longest run of identical picks is {longest_run}"
+    );
+
+    let a = picks.iter().filter(|&&is_a| is_a).count();
+    let ratio = a as f64 / total as f64;
+    assert!(
+        (0.45..=0.55).contains(&ratio),
+        "expected ~50%, got {:.1}%",
+        ratio * 100.0
+    );
+}
+
+#[tokio::test]
 async fn single_backend_receives_all_traffic() {
     let count = Arc::new(AtomicUsize::new(0));
 

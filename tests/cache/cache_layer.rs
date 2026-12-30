@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tower::{Layer, Service, ServiceBuilder, ServiceExt};
 use tower_resilience_cache::CacheLayer;
 
@@ -353,4 +354,64 @@ async fn layer_returns_correct_service_type() {
     let mut cloned = cached_service.clone();
     let result2 = cloned.ready().await.unwrap().call("test".to_string()).await;
     assert!(result2.is_ok());
+}
+
+#[tokio::test]
+async fn cache_hit_releases_inner_readiness() {
+    use tower::limit::ConcurrencyLimitLayer;
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let cc = Arc::clone(&call_count);
+
+    let service = tower::service_fn(move |req: String| {
+        let cc = Arc::clone(&cc);
+        async move {
+            cc.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(format!("Response: {}", req))
+        }
+    });
+
+    let cache_layer = CacheLayer::builder()
+        .max_size(10)
+        .key_extractor(|req: &String| req.clone())
+        .build()
+        .unwrap();
+
+    let service = ServiceBuilder::new()
+        .layer(cache_layer)
+        .layer(ConcurrencyLimitLayer::new(1))
+        .service(service);
+
+    let mut a = service.clone();
+    let mut b = service.clone();
+
+    // Prime the cache through A.
+    a.ready()
+        .await
+        .unwrap()
+        .call("hit".to_string())
+        .await
+        .unwrap();
+
+    // A reserves the only permit in `poll_ready`, then is served from the cache.
+    let response = a
+        .ready()
+        .await
+        .unwrap()
+        .call("hit".to_string())
+        .await
+        .unwrap();
+    assert_eq!(response, "Response: hit");
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+
+    // B can complete a miss while A is still alive.
+    let response = tokio::time::timeout(Duration::from_millis(500), async {
+        b.ready().await.unwrap().call("miss".to_string()).await
+    })
+    .await
+    .expect("cache hit kept the inner service's readiness reservation")
+    .unwrap();
+    assert_eq!(response, "Response: miss");
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
+    drop(a);
 }

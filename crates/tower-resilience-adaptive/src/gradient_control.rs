@@ -160,7 +160,7 @@ impl Gradient2Builder {
         self.initial_limit = limit;
         self
     }
-    /// Set the minimum concurrency limit.
+    /// Set the minimum concurrency limit. Must be at least 1.
     pub fn min_limit(mut self, limit: usize) -> Self {
         self.min_limit = limit;
         self
@@ -193,6 +193,9 @@ impl Gradient2Builder {
 
     /// Build a validated Gradient2 algorithm.
     pub fn build(self) -> Result<Gradient2, Gradient2ConfigError> {
+        if self.min_limit == 0 {
+            return Err(Gradient2ConfigError::ZeroMinLimit);
+        }
         if self.min_limit > self.max_limit {
             return Err(Gradient2ConfigError::MinExceedsMax {
                 min_limit: self.min_limit,
@@ -250,6 +253,10 @@ pub enum Gradient2ConfigError {
     /// The long-term RTT window cannot be empty.
     #[error("long_window must be greater than zero")]
     ZeroLongWindow,
+    /// The minimum limit is zero. A limit of zero admits no requests, so
+    /// nothing could ever raise it again.
+    #[error("min_limit must be greater than zero")]
+    ZeroMinLimit,
     /// The warmup period cannot be empty.
     #[error("warmup_samples must be greater than zero")]
     ZeroWarmupSamples,

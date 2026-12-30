@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 /// Represents the state of the circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,19 +64,112 @@ pub(crate) enum Admission {
     Rejected,
     /// The call is admitted.
     ///
-    /// `Some(permit)` is a `HalfOpen` admission: the caller must call
+    /// `permit` is `Some` for a `HalfOpen` admission: the caller must call
     /// `.forget()` on the permit once the call's result has been recorded
     /// (permanently consuming the reservation for this half-open cycle), or
     /// simply drop it if the call is cancelled before completing (returning
     /// the reservation to the pool without recording a result). `None` is a
     /// `Closed` admission, which does not consume half-open capacity.
-    Admitted(Option<OwnedSemaphorePermit>),
+    ///
+    /// `generation` identifies the state the call was admitted under and
+    /// must be passed back to [`Circuit::record_outcome`].
+    Admitted {
+        permit: Option<OwnedSemaphorePermit>,
+        generation: u64,
+    },
 }
 
-/// Represents a call record in the time-based sliding window.
+/// Number of buckets a time-based sliding window is divided into.
+const TIME_WINDOW_BUCKETS: u32 = 100;
+
+/// Calls recorded during one slice of the time-based sliding window.
 #[derive(Debug, Clone)]
-struct CallRecord {
-    timestamp: Instant,
+struct TimeBucket {
+    start: Instant,
+    total: usize,
+    failures: usize,
+    slow: usize,
+}
+
+/// Time-based sliding window, aggregated into buckets.
+///
+/// The window is split into [`TIME_WINDOW_BUCKETS`] slices and calls are
+/// counted per slice, so memory is bounded by the number of buckets and
+/// recording a call does not depend on how many calls the window holds. A
+/// call leaves the window together with its bucket, between one window and
+/// one window plus one bucket width after it was recorded.
+#[derive(Debug, Default)]
+struct TimeWindow {
+    buckets: VecDeque<TimeBucket>,
+    total: usize,
+    failures: usize,
+    slow: usize,
+}
+
+impl TimeWindow {
+    fn bucket_width(window: Duration) -> Duration {
+        window / TIME_WINDOW_BUCKETS
+    }
+
+    /// Drops the buckets whose calls are all older than `window`.
+    fn evict(&mut self, now: Instant, window: Duration) {
+        let max_age = window.saturating_add(Self::bucket_width(window));
+        while let Some(bucket) = self.buckets.front() {
+            if now.duration_since(bucket.start) <= max_age {
+                break;
+            }
+            self.total -= bucket.total;
+            self.failures -= bucket.failures;
+            self.slow -= bucket.slow;
+            self.buckets.pop_front();
+        }
+    }
+
+    fn record(&mut self, now: Instant, window: Duration, is_failure: bool, is_slow: bool) {
+        self.evict(now, window);
+
+        let width = Self::bucket_width(window);
+        let reuse_newest = self.buckets.back().is_some_and(|bucket| {
+            let age = now.duration_since(bucket.start);
+            age < width || age.is_zero()
+        });
+        if !reuse_newest {
+            self.buckets.push_back(TimeBucket {
+                start: now,
+                total: 0,
+                failures: 0,
+                slow: 0,
+            });
+        }
+        if let Some(bucket) = self.buckets.back_mut() {
+            bucket.total += 1;
+            bucket.failures += usize::from(is_failure);
+            bucket.slow += usize::from(is_slow);
+        }
+
+        self.total += 1;
+        self.failures += usize::from(is_failure);
+        self.slow += usize::from(is_slow);
+    }
+
+    /// Returns `(total, failures, successes, slow)`.
+    fn stats(&self) -> (usize, usize, usize, usize) {
+        (
+            self.total,
+            self.failures,
+            self.total - self.failures,
+            self.slow,
+        )
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Outcome of one call in the count-based sliding window.
+#[derive(Debug, Clone, Copy)]
+struct CountOutcome {
     is_failure: bool,
     is_slow: bool,
 }
@@ -85,13 +178,20 @@ pub(crate) struct Circuit {
     state: CircuitState,
     state_atomic: std::sync::Arc<AtomicU8>,
     last_state_change: std::time::Instant,
-    // Count-based window tracking
+    // Incremented on every state transition. A result is only counted when
+    // its call was admitted under the current generation.
+    generation: u64,
+    // Count-based window tracking: the outcomes of the last
+    // `sliding_window_size` calls, oldest first, and their totals.
+    count_window: VecDeque<CountOutcome>,
     failure_count: usize,
     success_count: usize,
     total_count: usize,
     slow_call_count: usize,
+    // Successful probes since the circuit entered `HalfOpen`.
+    half_open_successes: usize,
     // Time-based window tracking
-    call_records: VecDeque<CallRecord>,
+    time_window: TimeWindow,
     // FailureModel::ConsecutiveFailures tracking. Resets to 0 on every
     // success and on every state transition to Closed/HalfOpen.
     consecutive_failures: usize,
@@ -103,6 +203,9 @@ pub(crate) struct Circuit {
     // old, orphaned semaphore instance and can never leak capacity into the
     // current cycle.
     half_open_permits: Arc<Semaphore>,
+    // Notified on every state transition so backpressure waiters re-check
+    // the circuit instead of sleeping out their timer.
+    transitions: watch::Sender<()>,
 }
 
 impl Default for Circuit {
@@ -124,17 +227,26 @@ impl Circuit {
             state: CircuitState::Closed,
             state_atomic,
             last_state_change: std::time::Instant::now(),
+            generation: 0,
+            count_window: VecDeque::new(),
             failure_count: 0,
             success_count: 0,
             total_count: 0,
             slow_call_count: 0,
-            call_records: VecDeque::new(),
+            half_open_successes: 0,
+            time_window: TimeWindow::default(),
             consecutive_failures: 0,
             // No half-open cycle is active yet; `transition_to` allocates
             // the real semaphore the first time the circuit enters
             // `HalfOpen`.
             half_open_permits: Arc::new(Semaphore::new(0)),
+            transitions: watch::channel(()).0,
         }
+    }
+
+    /// Returns a receiver that is notified on the next state transition.
+    pub(crate) fn subscribe_transitions(&self) -> watch::Receiver<()> {
+        self.transitions.subscribe()
     }
 
     pub fn state(&self) -> CircuitState {
@@ -154,7 +266,7 @@ impl Circuit {
                     self.success_count,
                     self.slow_call_count,
                 ),
-                SlidingWindowType::TimeBased => self.time_based_stats(),
+                SlidingWindowType::TimeBased => self.time_window.stats(),
             };
 
         let failure_rate = if total_calls > 0 {
@@ -181,73 +293,90 @@ impl Circuit {
         }
     }
 
-    /// Clean up old records from the time-based window.
-    fn cleanup_old_records(&mut self, window_duration: Duration) {
-        let now = Instant::now();
-        while let Some(record) = self.call_records.front() {
-            if now.duration_since(record.timestamp) > window_duration {
-                self.call_records.pop_front();
-            } else {
+    /// Add an outcome to the count-based window, evicting the oldest
+    /// outcomes so the window never holds more than `window_size` calls.
+    fn push_count_outcome(&mut self, window_size: usize, outcome: CountOutcome) {
+        while self.count_window.len() >= window_size.max(1) {
+            let Some(evicted) = self.count_window.pop_front() else {
                 break;
-            }
-        }
-    }
-
-    /// Calculate statistics from time-based window.
-    fn time_based_stats(&self) -> (usize, usize, usize, usize) {
-        let mut total = 0;
-        let mut failures = 0;
-        let mut successes = 0;
-        let mut slow = 0;
-
-        for record in &self.call_records {
-            total += 1;
-            if record.is_failure {
-                failures += 1;
+            };
+            self.total_count -= 1;
+            if evicted.is_failure {
+                self.failure_count -= 1;
             } else {
-                successes += 1;
+                self.success_count -= 1;
             }
-            if record.is_slow {
-                slow += 1;
+            if evicted.is_slow {
+                self.slow_call_count -= 1;
             }
         }
 
-        (total, failures, successes, slow)
+        self.count_window.push_back(outcome);
+        self.total_count += 1;
+        if outcome.is_failure {
+            self.failure_count += 1;
+        } else {
+            self.success_count += 1;
+        }
+        if outcome.is_slow {
+            self.slow_call_count += 1;
+        }
     }
 
+    /// Records the result of a call admitted under `generation`.
+    ///
+    /// A result whose generation is no longer current is stale: the circuit
+    /// changed state while the call was in flight. Its events and call
+    /// metrics are still emitted, but it is not added to the window and
+    /// cannot cause a state transition.
+    pub(crate) fn record_outcome<C>(
+        &mut self,
+        config: &CircuitBreakerConfig<C>,
+        generation: u64,
+        is_failure: bool,
+        duration: std::time::Duration,
+    ) {
+        let current = generation == self.generation;
+        if is_failure {
+            self.record_failure_as(config, duration, current);
+        } else {
+            self.record_success_as(config, duration, current);
+        }
+    }
+
+    /// Records a success admitted under the current state.
+    #[cfg(test)]
     pub fn record_success<C>(
         &mut self,
         config: &CircuitBreakerConfig<C>,
         duration: std::time::Duration,
+    ) {
+        self.record_success_as(config, duration, true);
+    }
+
+    /// Records a failure admitted under the current state.
+    #[cfg(test)]
+    pub fn record_failure<C>(
+        &mut self,
+        config: &CircuitBreakerConfig<C>,
+        duration: std::time::Duration,
+    ) {
+        self.record_failure_as(config, duration, true);
+    }
+
+    fn record_success_as<C>(
+        &mut self,
+        config: &CircuitBreakerConfig<C>,
+        duration: std::time::Duration,
+        current: bool,
     ) {
         let is_slow = config
             .slow_call_duration_threshold
             .map(|threshold| duration >= threshold)
             .unwrap_or(false);
 
-        // A success resets the consecutive-failure counter regardless of the
-        // configured FailureModel; see ConsecutiveFailures.
-        self.consecutive_failures = 0;
-
-        // Update statistics based on window type
-        match config.sliding_window_type {
-            SlidingWindowType::CountBased => {
-                self.success_count += 1;
-                self.total_count += 1;
-                if is_slow {
-                    self.slow_call_count += 1;
-                }
-            }
-            SlidingWindowType::TimeBased => {
-                if let Some(window_duration) = config.sliding_window_duration {
-                    self.cleanup_old_records(window_duration);
-                    self.call_records.push_back(CallRecord {
-                        timestamp: Instant::now(),
-                        is_failure: false,
-                        is_slow,
-                    });
-                }
-            }
+        if current {
+            self.count_success(config, is_slow);
         }
 
         // Emit slow call event if needed
@@ -286,14 +415,14 @@ impl Circuit {
         // are still recorded for observability, but the circuit never trips
         // or recovers based on the outcome. State only changes via an
         // explicit force_open/force_closed/reset call.
-        if !config.manual_mode {
+        if current && !config.manual_mode {
             match self.state {
                 CircuitState::HalfOpen => {
-                    let success_count = match config.sliding_window_type {
-                        SlidingWindowType::CountBased => self.success_count,
-                        SlidingWindowType::TimeBased => self.time_based_stats().2,
-                    };
-                    if success_count >= config.permitted_calls_in_half_open {
+                    // Probe outcomes count from the start of the half-open
+                    // cycle whatever their age, so a time-based window
+                    // shorter than the gap between probes cannot keep the
+                    // circuit half-open.
+                    if self.half_open_successes >= config.permitted_calls_in_half_open {
                         self.transition_to(CircuitState::Closed, config);
                     }
                 }
@@ -304,40 +433,19 @@ impl Circuit {
         }
     }
 
-    pub fn record_failure<C>(
+    fn record_failure_as<C>(
         &mut self,
         config: &CircuitBreakerConfig<C>,
         duration: std::time::Duration,
+        current: bool,
     ) {
         let is_slow = config
             .slow_call_duration_threshold
             .map(|threshold| duration >= threshold)
             .unwrap_or(false);
 
-        // Track consecutive failures for FailureModel::ConsecutiveFailures.
-        // Maintained regardless of the active model so switching models via
-        // observability or live config is consistent.
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-
-        // Update statistics based on window type
-        match config.sliding_window_type {
-            SlidingWindowType::CountBased => {
-                self.failure_count += 1;
-                self.total_count += 1;
-                if is_slow {
-                    self.slow_call_count += 1;
-                }
-            }
-            SlidingWindowType::TimeBased => {
-                if let Some(window_duration) = config.sliding_window_duration {
-                    self.cleanup_old_records(window_duration);
-                    self.call_records.push_back(CallRecord {
-                        timestamp: Instant::now(),
-                        is_failure: true,
-                        is_slow,
-                    });
-                }
-            }
+        if current {
+            self.count_failure(config, is_slow);
         }
 
         // Emit slow call event if needed
@@ -372,15 +480,64 @@ impl Circuit {
                 .record(duration.as_secs_f64());
         }
 
-        // See the identical guard in `record_success` -- manual/external-only
+        // See the identical guard in `record_success_as` -- manual/external-only
         // mode never trips or recovers based on inner-service results.
-        if !config.manual_mode {
+        if current && !config.manual_mode {
             match self.state {
                 CircuitState::HalfOpen => {
                     self.transition_to(CircuitState::Open, config);
                 }
                 _ => {
                     self.evaluate_window(config);
+                }
+            }
+        }
+    }
+
+    /// Adds a success to the window and the half-open probe count.
+    fn count_success<C>(&mut self, config: &CircuitBreakerConfig<C>, is_slow: bool) {
+        // A success resets the consecutive-failure counter regardless of the
+        // configured FailureModel; see ConsecutiveFailures.
+        self.consecutive_failures = 0;
+
+        if self.state == CircuitState::HalfOpen {
+            self.half_open_successes += 1;
+        }
+
+        self.push_outcome(config, false, is_slow);
+    }
+
+    /// Adds a failure to the window.
+    fn count_failure<C>(&mut self, config: &CircuitBreakerConfig<C>, is_slow: bool) {
+        // Track consecutive failures for FailureModel::ConsecutiveFailures.
+        // Maintained regardless of the active model so switching models via
+        // observability or live config is consistent.
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+
+        self.push_outcome(config, true, is_slow);
+    }
+
+    /// Adds an outcome to the configured sliding window.
+    fn push_outcome<C>(
+        &mut self,
+        config: &CircuitBreakerConfig<C>,
+        is_failure: bool,
+        is_slow: bool,
+    ) {
+        match config.sliding_window_type {
+            SlidingWindowType::CountBased => {
+                self.push_count_outcome(
+                    config.sliding_window_size,
+                    CountOutcome {
+                        is_failure,
+                        is_slow,
+                    },
+                );
+            }
+            SlidingWindowType::TimeBased => {
+                if let Some(window_duration) = config.sliding_window_duration {
+                    self.time_window
+                        .record(Instant::now(), window_duration, is_failure, is_slow);
                 }
             }
         }
@@ -396,7 +553,10 @@ impl Circuit {
                         timestamp: Instant::now(),
                         state: self.state,
                     });
-                Admission::Admitted(None)
+                Admission::Admitted {
+                    permit: None,
+                    generation: self.generation,
+                }
             }
             CircuitState::Open => {
                 // In manual mode the `wait_duration_in_open` recovery timer
@@ -432,7 +592,10 @@ impl Circuit {
                                 timestamp: Instant::now(),
                                 state: self.state,
                             });
-                        Admission::Admitted(Some(permit))
+                        Admission::Admitted {
+                            permit: Some(permit),
+                            generation: self.generation,
+                        }
                     }
                     Err(_) => {
                         self.record_rejection(config);
@@ -544,22 +707,29 @@ impl Circuit {
             )
             .increment(1);
 
-            gauge!("circuitbreaker_state", "circuitbreaker" => config.name.clone(), "state" => match state {
-                CircuitState::Closed => "Closed",
-                CircuitState::Open => "Open",
-                CircuitState::HalfOpen => "HalfOpen",
-            })
-            .set(1.0);
+            // Clear the gauge of the state being left so exactly one state
+            // reads 1 at a time.
+            for (gauge_state, value) in [(from_state, 0.0), (state, 1.0)] {
+                gauge!("circuitbreaker_state", "circuitbreaker" => config.name.clone(), "state" => match gauge_state {
+                    CircuitState::Closed => "Closed",
+                    CircuitState::Open => "Open",
+                    CircuitState::HalfOpen => "HalfOpen",
+                })
+                .set(value);
+            }
         }
 
         self.state = state;
+        self.generation = self.generation.wrapping_add(1);
         self.state_atomic.store(state as u8, Ordering::Release);
         self.last_state_change = std::time::Instant::now();
         self.success_count = 0;
         self.failure_count = 0;
         self.total_count = 0;
         self.slow_call_count = 0;
-        self.call_records.clear();
+        self.count_window.clear();
+        self.half_open_successes = 0;
+        self.time_window.clear();
         self.consecutive_failures = 0;
 
         if state == CircuitState::HalfOpen {
@@ -569,6 +739,8 @@ impl Circuit {
             // one.
             self.half_open_permits = Arc::new(Semaphore::new(config.permitted_calls_in_half_open));
         }
+
+        self.transitions.send_replace(());
     }
 
     fn evaluate_window<C>(&mut self, config: &CircuitBreakerConfig<C>) {
@@ -582,9 +754,9 @@ impl Circuit {
                 ),
                 SlidingWindowType::TimeBased => {
                     if let Some(window_duration) = config.sliding_window_duration {
-                        self.cleanup_old_records(window_duration);
+                        self.time_window.evict(Instant::now(), window_duration);
                     }
-                    self.time_based_stats()
+                    self.time_window.stats()
                 }
             };
 
@@ -622,5 +794,116 @@ impl Circuit {
             self.transition_to(CircuitState::Open, config);
         }
         // Don't transition to closed if we're in HalfOpen - that happens via record_success
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classifier::DefaultClassifier;
+    use tower_resilience_core::EventListeners;
+
+    fn time_based_config(manual_mode: bool) -> CircuitBreakerConfig<DefaultClassifier> {
+        CircuitBreakerConfig {
+            failure_rate_threshold: 0.5,
+            sliding_window_type: SlidingWindowType::TimeBased,
+            sliding_window_size: 100,
+            sliding_window_duration: Some(Duration::from_secs(60)),
+            wait_duration_in_open: Duration::from_secs(1),
+            permitted_calls_in_half_open: 1,
+            failure_classifier: DefaultClassifier,
+            minimum_number_of_calls: 10,
+            slow_call_duration_threshold: None,
+            slow_call_rate_threshold: 1.0,
+            failure_model: FailureModel::SlidingWindow,
+            event_listeners: EventListeners::new(),
+            name: "test".into(),
+            backpressure: false,
+            manual_mode,
+        }
+    }
+
+    /// Best of three timings of recording 10,000 calls into a 60 s window
+    /// that already holds `prefill` records.
+    fn time_to_record_with_prefill(prefill: usize) -> Duration {
+        // Manual mode skips window evaluation, which keeps the prefill cheap
+        // whatever the window implementation costs.
+        let prefill_config = time_based_config(true);
+        let config = time_based_config(false);
+        let call = Duration::from_millis(1);
+
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let mut circuit = Circuit::new();
+            for _ in 0..prefill {
+                circuit.record_success(&prefill_config, call);
+            }
+            let start = Instant::now();
+            for _ in 0..10_000 {
+                circuit.record_success(&config, call);
+            }
+            best = best.min(start.elapsed());
+            assert_eq!(circuit.metrics(&config).total_calls, prefill + 10_000);
+            let buckets = circuit.time_window.buckets.len();
+            assert!(
+                buckets <= TIME_WINDOW_BUCKETS as usize + 2,
+                "window memory grows with the number of records: {buckets} buckets"
+            );
+        }
+        best
+    }
+
+    #[test]
+    fn time_window_cost_does_not_grow_with_records() {
+        let small = time_to_record_with_prefill(1_000);
+        let large = time_to_record_with_prefill(200_000);
+        assert!(
+            large <= small * 5,
+            "recording 10,000 calls took {large:?} with 200,000 records in the window \
+             and {small:?} with 1,000"
+        );
+    }
+}
+
+#[cfg(test)]
+mod time_window_tests {
+    use super::*;
+
+    #[test]
+    fn calls_leave_the_window_once_older_than_the_window() {
+        let window = Duration::from_secs(10);
+        let start = Instant::now();
+        let mut time_window = TimeWindow::default();
+
+        time_window.record(start, window, true, true);
+        time_window.record(start + Duration::from_secs(5), window, false, false);
+        assert_eq!(time_window.stats(), (2, 1, 1, 1));
+
+        // Still inside the window.
+        time_window.evict(start + Duration::from_secs(10), window);
+        assert_eq!(time_window.stats(), (2, 1, 1, 1));
+
+        // The first call is older than the window plus one bucket.
+        time_window.evict(start + Duration::from_millis(10_101), window);
+        assert_eq!(time_window.stats(), (1, 0, 1, 0));
+
+        time_window.evict(start + Duration::from_secs(16), window);
+        assert_eq!(time_window.stats(), (0, 0, 0, 0));
+        assert!(time_window.buckets.is_empty());
+    }
+
+    #[test]
+    fn bucket_count_is_bounded_by_the_window() {
+        let window = Duration::from_secs(1);
+        let start = Instant::now();
+        let mut time_window = TimeWindow::default();
+
+        for step in 0..100_000u64 {
+            let now = start + Duration::from_micros(step * 100);
+            time_window.record(now, window, step % 2 == 0, false);
+            assert!(time_window.buckets.len() <= TIME_WINDOW_BUCKETS as usize + 2);
+        }
+        // 10 s of calls at 10,000 per second: about one window is retained.
+        assert!(time_window.total >= 10_000 && time_window.total <= 10_200);
     }
 }

@@ -47,6 +47,11 @@ pub struct AimdConfig {
     /// Initial limit value.
     pub initial_limit: usize,
     /// Minimum limit (floor).
+    ///
+    /// Zero is accepted here: the controller raises a limit of zero again on
+    /// the next success. A caller that admits work only while the limit is
+    /// above zero never sees that success, so it must reject a zero floor
+    /// itself (see [`AimdConfigError::ZeroMinLimit`]).
     pub min_limit: usize,
     /// Maximum limit (ceiling).
     pub max_limit: usize,
@@ -146,6 +151,14 @@ pub enum AimdConfigError {
     /// `increase_by` is zero, which would make the additive increase a no-op.
     #[error("increase_by must be greater than zero")]
     ZeroIncrease,
+    /// `min_limit` is zero where the limit gates admission. A limit of zero
+    /// admits nothing, so no success could ever raise it again.
+    ///
+    /// [`AimdConfig::validate`] does not return this; it is returned by
+    /// callers that cannot recover from a limit of zero, such as the adaptive
+    /// concurrency limiter.
+    #[error("min_limit must be greater than zero")]
+    ZeroMinLimit,
     /// `decrease_factor` is not finite, or not in the range `[0.0, 1.0)`.
     #[error("decrease_factor ({0}) must be finite and in the range [0.0, 1.0)")]
     InvalidDecreaseFactor(f64),
@@ -205,37 +218,48 @@ impl AimdController {
     }
 
     /// Record a success - increases the limit additively.
+    ///
+    /// The controller has no view of load: every call raises the limit, up
+    /// to `max_limit`. A caller that should only grow the limit while it is
+    /// actually being used (a concurrency limiter, for example) must decide
+    /// itself whether to report the success.
     pub fn record_success(&self) {
         let increase_by = self.config.increase_by;
         let max_limit = self.config.max_limit;
-        self.limit
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_add(increase_by).min(max_limit))
-            })
-            .expect("update closure always returns Some");
+        self.update_limit(|current| current.saturating_add(increase_by).min(max_limit));
     }
 
     /// Record a failure - decreases the limit multiplicatively.
     pub fn record_failure(&self) {
         let decrease_factor = self.config.decrease_factor;
         let min_limit = self.config.min_limit;
-        self.limit
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                let decreased = (current as f64 * decrease_factor) as usize;
-                Some(decreased.max(min_limit))
-            })
-            .expect("update closure always returns Some");
+        self.update_limit(|current| {
+            let decreased = (current as f64 * decrease_factor) as usize;
+            decreased.max(min_limit)
+        });
     }
 
     /// Record multiple successes at once.
     pub fn record_successes(&self, count: usize) {
         let increase = self.config.increase_by.saturating_mul(count);
         let max_limit = self.config.max_limit;
-        self.limit
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_add(increase).min(max_limit))
-            })
-            .expect("update closure always returns Some");
+        self.update_limit(|current| current.saturating_add(increase).min(max_limit));
+    }
+
+    /// Atomically replace the limit with `next(current)`.
+    fn update_limit(&self, next: impl Fn(usize) -> usize) {
+        let mut current = self.limit.load(Ordering::Relaxed);
+        loop {
+            match self.limit.compare_exchange_weak(
+                current,
+                next(current),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Reset the limit to its initial value.
@@ -338,6 +362,21 @@ mod tests {
 
         controller.record_success();
         assert_eq!(controller.limit(), 14);
+    }
+
+    #[test]
+    fn test_every_success_raises_the_limit_whatever_the_load() {
+        // The controller is told nothing about load, so it cannot hold the
+        // limit back; that decision belongs to the caller.
+        let config = AimdConfig::default()
+            .with_initial_limit(10)
+            .with_max_limit(100);
+        let controller = AimdController::new(config).unwrap();
+
+        for _ in 0..90 {
+            controller.record_success();
+        }
+        assert_eq!(controller.limit(), 100);
     }
 
     #[test]
@@ -515,6 +554,20 @@ mod tests {
             let err = AimdController::new(config).unwrap_err();
             assert!(matches!(err, AimdConfigError::InvalidDecreaseFactor(_)));
         }
+    }
+
+    #[test]
+    fn test_zero_min_limit_is_accepted_and_recovers_on_success() {
+        let config = AimdConfig::default()
+            .with_min_limit(0)
+            .with_decrease_factor(0.0);
+        let controller = AimdController::new(config).unwrap();
+
+        controller.record_failure();
+        assert_eq!(controller.limit(), 0);
+
+        controller.record_success();
+        assert_eq!(controller.limit(), 1);
     }
 
     #[test]
