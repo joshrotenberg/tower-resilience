@@ -298,3 +298,59 @@ async fn reset_wakes_backpressure_waiters() {
     .await;
     assert!(woke, "waiter was not woken within 100 ms of reset()");
 }
+
+/// Trips a breaker with window 2 by sending two failures through `breaker`.
+async fn trip<S>(breaker: &mut S)
+where
+    S: Service<()>,
+{
+    for _ in 0..2 {
+        let _ = breaker.call(()).await;
+    }
+}
+
+/// By design, a layer from plain `build()` gives every `Layer::layer` call
+/// its own circuit, while `build_with_handle()` shares one circuit across
+/// them. Frameworks that re-apply the layer per request need the latter.
+#[tokio::test]
+async fn plain_build_gives_each_layer_call_its_own_circuit() {
+    let always_fail = || toggled(Arc::new(AtomicBool::new(true)));
+
+    let layer = CircuitBreakerLayer::builder()
+        .failure_rate_threshold(0.5)
+        .sliding_window_size(2)
+        .minimum_number_of_calls(2)
+        .build()
+        .unwrap();
+    let mut first = layer.layer(always_fail());
+    let second = layer.layer(always_fail());
+    trip(&mut first).await;
+    assert_eq!(first.state().await, CircuitState::Open);
+    assert_eq!(
+        second.state().await,
+        CircuitState::Closed,
+        "plain build(): the second service has its own circuit"
+    );
+    assert_eq!(
+        first.clone().state().await,
+        CircuitState::Open,
+        "clones of one service share its circuit"
+    );
+
+    let (layer, handle) = CircuitBreakerLayer::builder()
+        .failure_rate_threshold(0.5)
+        .sliding_window_size(2)
+        .minimum_number_of_calls(2)
+        .build_with_handle()
+        .unwrap();
+    let mut first = layer.layer(always_fail());
+    let second = layer.layer(always_fail());
+    trip(&mut first).await;
+    assert_eq!(first.state().await, CircuitState::Open);
+    assert_eq!(
+        second.state().await,
+        CircuitState::Open,
+        "build_with_handle(): every service from the layer shares one circuit"
+    );
+    assert!(handle.is_open());
+}

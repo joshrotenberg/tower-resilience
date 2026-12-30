@@ -885,6 +885,21 @@ impl<C> CircuitBreakerConfigBuilder<C> {
 
     /// Builds the configuration and returns a CircuitBreakerLayer.
     ///
+    /// # Warning: one circuit per `Layer::layer` call
+    ///
+    /// Each call to `Layer::layer` on the returned layer creates a service
+    /// with its own, fresh circuit. Clones of that service share the circuit,
+    /// but two services made by two `layer` calls do not. This matches
+    /// tower's own limit layers.
+    ///
+    /// Some frameworks apply a layer again for every request or connection
+    /// (axum's `Router::layer` can, depending on how the stack is composed).
+    /// With `build()` each of those requests then gets a new circuit that
+    /// has seen no failures, so the breaker never opens. Use
+    /// [`build_with_handle`](Self::build_with_handle) in that case: every
+    /// service its layer produces shares one circuit. The handle can be
+    /// dropped if it is not needed.
+    ///
     /// # Errors
     ///
     /// Returns [`CircuitBreakerConfigError`] if the configuration is invalid:

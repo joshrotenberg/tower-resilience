@@ -188,6 +188,14 @@ axum HTTP middleware, which is a materially different integration shape:
   fresh (i.e., never-tripping) circuit state on every request. This is a
   general Tower-layer-with-axum caveat (their own `bulkhead_layer()` has the
   identical comment), not specific to the circuit breaker.
+
+  > **Warning for axum and similar frameworks:** a layer from plain `build()`
+  > gives every `Layer::layer` call its own circuit. This is by design and
+  > matches tower's own limit layers, but when the framework re-applies the
+  > layer per request each request sees a fresh, closed circuit and the
+  > breaker never opens. Build the layer with `build_with_handle()` (and drop
+  > the handle if unused) so all services it produces share one circuit.
+
 - Also does not use `force_open`/`force_closed`/`manual_mode` or a shared
   `CircuitBreakerHandle`.
 
