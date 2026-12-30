@@ -11,7 +11,8 @@
 //! ## AIMD (Additive Increase Multiplicative Decrease)
 //!
 //! The classic TCP congestion control algorithm:
-//! - On success with low latency: increase limit by a fixed amount
+//! - On success with low latency, while at least half the limit is in flight:
+//!   increase limit by a fixed amount
 //! - On failure or high latency: decrease limit by a factor (e.g., halve it)
 //!
 //! This creates a "sawtooth" pattern as it continuously probes for capacity.
@@ -149,7 +150,8 @@ mod tests {
     #[tokio::test]
     async fn test_limit_increases_on_fast_responses() {
         let service = tower::service_fn(|_req: ()| async {
-            // Fast response
+            // Fast response, held long enough for the requests to overlap
+            tokio::time::sleep(Duration::from_millis(50)).await;
             Ok::<_, &str>(())
         });
 
@@ -163,15 +165,35 @@ mod tests {
         let initial_limit = algorithm.limit();
         let algorithm = Arc::new(algorithm);
 
-        let mut service = AdaptiveService::new(service, Arc::clone(&algorithm));
+        let service = AdaptiveService::new(service, Arc::clone(&algorithm));
 
-        // Make several requests
-        for _ in 0..5 {
-            service.ready().await.unwrap().call(()).await.unwrap();
+        // Keep most of the limit in flight; an idle limiter does not grow.
+        let mut handles = vec![];
+        for _ in 0..8 {
+            let mut svc = service.clone();
+            handles.push(tokio::spawn(async move {
+                svc.ready().await.unwrap().call(()).await.unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
         }
 
         // Limit should have increased
         assert!(algorithm.limit() > initial_limit);
+    }
+
+    #[tokio::test]
+    async fn aimd_does_not_grow_for_sequential_light_load() {
+        let service = tower::service_fn(|req: i32| async move { Ok::<_, &str>(req * 2) });
+        let algorithm = Arc::new(Aimd::builder().initial_limit(10).build().unwrap());
+        let mut service = AdaptiveService::new(service, Arc::clone(&algorithm));
+
+        for request in 0..30 {
+            service.ready().await.unwrap().call(request).await.unwrap();
+        }
+
+        assert_eq!(algorithm.limit(), 10);
     }
 
     #[tokio::test]

@@ -49,6 +49,14 @@ pub trait ConcurrencyAlgorithm: Send + Sync {
 /// - On failure/timeout: decrease limit by a factor
 ///
 /// The algorithm creates a "sawtooth" pattern as it probes for capacity.
+///
+/// When the load is known
+/// ([`record_success_with_load`](ConcurrencyAlgorithm::record_success_with_load),
+/// which the adaptive service uses), a success raises the limit only if at
+/// least half the limit is in flight, so the limit does not drift to its
+/// maximum while traffic is light.
+/// [`record_success`](ConcurrencyAlgorithm::record_success) carries no load
+/// and always raises it.
 pub struct Aimd {
     controller: AimdController,
     /// Latency threshold above which we consider the system congested.
@@ -86,6 +94,15 @@ impl ConcurrencyAlgorithm for Aimd {
             // High latency indicates congestion
             self.controller.record_failure();
         } else {
+            self.controller.record_success();
+        }
+    }
+
+    fn record_success_with_load(&self, latency: Duration, in_flight: usize) {
+        if latency > self.latency_threshold {
+            self.controller.record_failure();
+        } else if in_flight.saturating_mul(2) >= self.controller.limit() {
+            // A completion observes itself as in flight.
             self.controller.record_success();
         }
     }
@@ -506,7 +523,7 @@ impl ConcurrencyAlgorithm for Algorithm {
 
     fn record_success_with_load(&self, latency: Duration, in_flight: usize) {
         match self {
-            Algorithm::Aimd(a) => a.record_success(latency),
+            Algorithm::Aimd(a) => a.record_success_with_load(latency, in_flight),
             Algorithm::Vegas(v) => v.record_success(latency),
             Algorithm::Gradient2(g) => g.record_success_with_load(latency, in_flight),
         }

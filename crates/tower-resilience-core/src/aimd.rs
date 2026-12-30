@@ -218,6 +218,11 @@ impl AimdController {
     }
 
     /// Record a success - increases the limit additively.
+    ///
+    /// The controller has no view of load: every call raises the limit, up
+    /// to `max_limit`. A caller that should only grow the limit while it is
+    /// actually being used (a concurrency limiter, for example) must decide
+    /// itself whether to report the success.
     pub fn record_success(&self) {
         let increase_by = self.config.increase_by;
         let max_limit = self.config.max_limit;
@@ -351,6 +356,21 @@ mod tests {
 
         controller.record_success();
         assert_eq!(controller.limit(), 14);
+    }
+
+    #[test]
+    fn test_every_success_raises_the_limit_whatever_the_load() {
+        // The controller is told nothing about load, so it cannot hold the
+        // limit back; that decision belongs to the caller.
+        let config = AimdConfig::default()
+            .with_initial_limit(10)
+            .with_max_limit(100);
+        let controller = AimdController::new(config).unwrap();
+
+        for _ in 0..90 {
+            controller.record_success();
+        }
+        assert_eq!(controller.limit(), 100);
     }
 
     #[test]

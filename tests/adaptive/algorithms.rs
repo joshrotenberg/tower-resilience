@@ -380,3 +380,55 @@ fn test_zero_initial_limit_never_gives_a_working_limit_of_zero() {
         assert_eq!(algorithm.limit(), 1);
     }
 }
+
+#[tokio::test]
+async fn test_aimd_does_not_raise_limit_under_light_load() {
+    let service = tower::service_fn(|_req: ()| async { Ok::<_, &str>(()) });
+
+    let mut service = ServiceBuilder::new()
+        .layer(AdaptiveLimiterLayer::new(
+            Aimd::builder()
+                .initial_limit(10)
+                .max_limit(100)
+                .latency_threshold(Duration::from_secs(1))
+                .build()
+                .unwrap(),
+        ))
+        .service(service);
+
+    // One request in flight at a time, far below the limit of 10.
+    for _ in 0..50 {
+        service.ready().await.unwrap().call(()).await.unwrap();
+    }
+
+    assert_eq!(service.limit(), 10);
+}
+
+#[test]
+fn test_aimd_raises_limit_only_when_half_the_limit_is_in_flight() {
+    let fast = Duration::from_millis(1);
+    let build = || {
+        Aimd::builder()
+            .initial_limit(10)
+            .latency_threshold(Duration::from_millis(100))
+            .build()
+            .unwrap()
+    };
+
+    let aimd = build();
+    aimd.record_success_with_load(fast, 4);
+    assert_eq!(aimd.limit(), 10);
+    aimd.record_success_with_load(fast, 5);
+    assert_eq!(aimd.limit(), 11);
+
+    let algorithm = Algorithm::Aimd(build());
+    algorithm.record_success_with_load(fast, 4);
+    assert_eq!(algorithm.limit(), 10);
+    algorithm.record_success_with_load(fast, 5);
+    assert_eq!(algorithm.limit(), 11);
+
+    // A slow response is a congestion signal whatever the load.
+    let aimd = build();
+    aimd.record_success_with_load(Duration::from_millis(150), 1);
+    assert_eq!(aimd.limit(), 5);
+}
