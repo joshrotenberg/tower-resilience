@@ -242,3 +242,59 @@ async fn stale_success_does_not_close_half_open_circuit() {
     assert!(probe.await.unwrap().is_err());
     assert_eq!(breaker.state().await, CircuitState::Open);
 }
+
+/// Runs `control` on the handle while a backpressure waiter is parked on an
+/// open circuit, and returns whether the waiter became ready within 100 ms.
+async fn backpressure_waiter_wakes_after<F, Fut>(control: F) -> bool
+where
+    F: FnOnce(tower_resilience_circuitbreaker::CircuitBreakerHandle) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    use tower::ServiceExt;
+
+    let (layer, handle) = CircuitBreakerLayer::builder()
+        .wait_duration_in_open(Duration::from_secs(5))
+        .backpressure()
+        .build_with_handle()
+        .unwrap();
+    let mut breaker = layer.layer(toggled(Arc::new(AtomicBool::new(false))));
+
+    handle.force_open().await;
+    let waiter = tokio::spawn(async move {
+        breaker.ready().await.unwrap();
+        breaker.call(()).await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiter.is_finished(), "waiter is parked while open");
+
+    control(handle).await;
+    match tokio::time::timeout(Duration::from_millis(100), waiter).await {
+        Ok(result) => {
+            result.unwrap().unwrap();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// `force_closed()` wakes backpressure waiters without waiting for
+/// `wait_duration_in_open`.
+#[tokio::test]
+async fn force_closed_wakes_backpressure_waiters() {
+    let woke = backpressure_waiter_wakes_after(|handle| async move {
+        handle.force_closed().await;
+    })
+    .await;
+    assert!(woke, "waiter was not woken within 100 ms of force_closed()");
+}
+
+/// `reset()` wakes backpressure waiters without waiting for
+/// `wait_duration_in_open`.
+#[tokio::test]
+async fn reset_wakes_backpressure_waiters() {
+    let woke = backpressure_waiter_wakes_after(|handle| async move {
+        handle.reset().await;
+    })
+    .await;
+    assert!(woke, "waiter was not woken within 100 ms of reset()");
+}

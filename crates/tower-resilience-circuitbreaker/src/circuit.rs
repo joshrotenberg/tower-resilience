@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 /// Represents the state of the circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +123,9 @@ pub(crate) struct Circuit {
     // old, orphaned semaphore instance and can never leak capacity into the
     // current cycle.
     half_open_permits: Arc<Semaphore>,
+    // Notified on every state transition so backpressure waiters re-check
+    // the circuit instead of sleeping out their timer.
+    transitions: watch::Sender<()>,
 }
 
 impl Default for Circuit {
@@ -157,7 +160,13 @@ impl Circuit {
             // the real semaphore the first time the circuit enters
             // `HalfOpen`.
             half_open_permits: Arc::new(Semaphore::new(0)),
+            transitions: watch::channel(()).0,
         }
+    }
+
+    /// Returns a receiver that is notified on the next state transition.
+    pub(crate) fn subscribe_transitions(&self) -> watch::Receiver<()> {
+        self.transitions.subscribe()
     }
 
     pub fn state(&self) -> CircuitState {
@@ -684,6 +693,8 @@ impl Circuit {
             // one.
             self.half_open_permits = Arc::new(Semaphore::new(config.permitted_calls_in_half_open));
         }
+
+        self.transitions.send_replace(());
     }
 
     fn evaluate_window<C>(&mut self, config: &CircuitBreakerConfig<C>) {
