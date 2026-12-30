@@ -17,6 +17,9 @@ use tracing::{debug, info, warn};
 #[cfg(feature = "metrics")]
 use metrics::{counter, gauge};
 
+/// Cap on the ejection duration when none is configured.
+const DEFAULT_MAX_EJECTION_DURATION: Duration = Duration::from_secs(300);
+
 /// State for a single instance tracked by the detector.
 struct InstanceState {
     /// Whether this instance is currently ejected.
@@ -71,7 +74,8 @@ impl OutlierDetector {
     /// Defaults:
     /// - `max_ejection_percent`: 50%
     /// - `base_ejection_duration`: 30 seconds
-    /// - No max ejection duration cap
+    /// - `max_ejection_duration`: 5 minutes, or `base_ejection_duration` if
+    ///   that is longer
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(DetectorInner {
@@ -98,7 +102,8 @@ impl OutlierDetector {
     ///
     /// The actual ejection duration for an instance is
     /// `base_ejection_duration * 2^(ejection_count - 1)`, providing
-    /// exponential backoff for repeatedly-ejected instances.
+    /// exponential backoff for repeatedly-ejected instances, capped at
+    /// [`max_ejection_duration`](Self::max_ejection_duration).
     pub fn base_ejection_duration(self, duration: Duration) -> Self {
         self.inner.lock().unwrap().base_ejection_duration = duration;
         self
@@ -106,9 +111,10 @@ impl OutlierDetector {
 
     /// Sets the maximum ejection duration cap.
     ///
-    /// Without this, exponential backoff can grow very large for
-    /// repeatedly-ejected instances. When set, the ejection duration
-    /// is capped at this value.
+    /// The ejection duration of a repeatedly-ejected instance stops growing
+    /// at this value. Defaults to 5 minutes, or to `base_ejection_duration`
+    /// if that is longer. An explicit value replaces the default, whether
+    /// shorter or longer.
     pub fn max_ejection_duration(self, duration: Duration) -> Self {
         self.inner.lock().unwrap().max_ejection_duration = Some(duration);
         self
@@ -391,11 +397,8 @@ impl OutlierDetector {
         ejection_count: usize,
     ) -> Duration {
         let multiplier = 2u32.saturating_pow((ejection_count - 1) as u32);
-        let duration = base.saturating_mul(multiplier);
-        match max {
-            Some(max_dur) => duration.min(max_dur),
-            None => duration,
-        }
+        let max = max.unwrap_or_else(|| DEFAULT_MAX_EJECTION_DURATION.max(base));
+        base.saturating_mul(multiplier).min(max)
     }
 }
 
@@ -509,6 +512,64 @@ mod tests {
             3, // would be 120s, capped at 90s
         );
         assert_eq!(dur, Duration::from_secs(90));
+    }
+
+    /// Ejects `name` `times` times, forcing recovery in between, and returns
+    /// the duration of each ejection.
+    fn ejection_durations(detector: &OutlierDetector, name: &str, times: usize) -> Vec<Duration> {
+        let mut durations = Vec::with_capacity(times);
+        for _ in 0..times {
+            assert!(detector.record_failure(name));
+            {
+                let mut inner = detector.inner.lock().unwrap();
+                let instance = inner.instances.get_mut(name).unwrap();
+                durations.push(instance.ejection_duration);
+                instance.ejection_duration = Duration::ZERO;
+            }
+            assert!(!detector.is_ejected(name));
+        }
+        durations
+    }
+
+    #[test]
+    fn ejection_duration_is_capped_by_default() {
+        let detector = OutlierDetector::new().max_ejection_percent(100);
+        detector.register("backend-1", 1);
+
+        let durations = ejection_durations(&detector, "backend-1", 16);
+
+        assert_eq!(durations[0], Duration::from_secs(30));
+        assert_eq!(durations[3], Duration::from_secs(240));
+        assert!(
+            durations[15] <= Duration::from_secs(300),
+            "16th ejection lasts {:?}",
+            durations[15]
+        );
+    }
+
+    #[test]
+    fn explicit_max_ejection_duration_overrides_default_cap() {
+        let detector = OutlierDetector::new()
+            .max_ejection_percent(100)
+            .max_ejection_duration(Duration::from_secs(3600));
+        detector.register("backend-1", 1);
+
+        let durations = ejection_durations(&detector, "backend-1", 16);
+
+        assert_eq!(durations[5], Duration::from_secs(960));
+        assert_eq!(durations[15], Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn default_cap_does_not_shorten_base_ejection_duration() {
+        let detector = OutlierDetector::new()
+            .max_ejection_percent(100)
+            .base_ejection_duration(Duration::from_secs(600));
+        detector.register("backend-1", 1);
+
+        let durations = ejection_durations(&detector, "backend-1", 3);
+
+        assert_eq!(durations, vec![Duration::from_secs(600); 3]);
     }
 
     #[test]
