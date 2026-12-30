@@ -7,7 +7,7 @@
 use crate::events::OutlierDetectionEvent;
 use crate::strategy::EjectionStrategy;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tower_resilience_core::events::EventListeners;
 
@@ -65,10 +65,20 @@ struct DetectorInner {
     base_ejection_duration: Duration,
     max_ejection_duration: Option<Duration>,
     pattern_name: String,
-    event_listeners: EventListeners<OutlierDetectionEvent>,
+    event_listeners: Arc<EventListeners<OutlierDetectionEvent>>,
 }
 
 impl OutlierDetector {
+    /// Locks the shared state.
+    ///
+    /// Listeners never run while the lock is held. A custom
+    /// [`EjectionStrategy`] does, and may panic; recovering poison is safe
+    /// because each strategy call happens before the related state update or
+    /// after it is complete.
+    fn lock(&self) -> MutexGuard<'_, DetectorInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Creates a new `OutlierDetector` with default settings.
     ///
     /// Defaults:
@@ -84,7 +94,7 @@ impl OutlierDetector {
                 base_ejection_duration: Duration::from_secs(30),
                 max_ejection_duration: None,
                 pattern_name: "outlier_detection".to_string(),
-                event_listeners: EventListeners::new(),
+                event_listeners: Arc::new(EventListeners::new()),
             })),
         }
     }
@@ -94,7 +104,7 @@ impl OutlierDetector {
     /// This prevents cascading ejections from taking down the entire fleet.
     /// Value should be between 0 and 100. Default is 50.
     pub fn max_ejection_percent(self, percent: usize) -> Self {
-        self.inner.lock().unwrap().max_ejection_percent = percent as f64;
+        self.lock().max_ejection_percent = percent as f64;
         self
     }
 
@@ -105,7 +115,7 @@ impl OutlierDetector {
     /// exponential backoff for repeatedly-ejected instances, capped at
     /// [`max_ejection_duration`](Self::max_ejection_duration).
     pub fn base_ejection_duration(self, duration: Duration) -> Self {
-        self.inner.lock().unwrap().base_ejection_duration = duration;
+        self.lock().base_ejection_duration = duration;
         self
     }
 
@@ -116,22 +126,25 @@ impl OutlierDetector {
     /// if that is longer. An explicit value replaces the default, whether
     /// shorter or longer.
     pub fn max_ejection_duration(self, duration: Duration) -> Self {
-        self.inner.lock().unwrap().max_ejection_duration = Some(duration);
+        self.lock().max_ejection_duration = Some(duration);
         self
     }
 
     /// Sets the pattern name used in events.
     pub fn name(self, name: impl Into<String>) -> Self {
-        self.inner.lock().unwrap().pattern_name = name.into();
+        self.lock().pattern_name = name.into();
         self
     }
 
     /// Adds an event listener for ejection events.
+    ///
+    /// Listeners run after the detector's lock is released, so they may call
+    /// back into the detector.
     pub fn on_ejection<F>(self, f: F) -> Self
     where
         F: Fn(&str, usize) + Send + Sync + 'static,
     {
-        self.inner.lock().unwrap().event_listeners.add(
+        Arc::make_mut(&mut self.lock().event_listeners).add(
             tower_resilience_core::events::FnListener::new(move |event| {
                 if let OutlierDetectionEvent::Ejected {
                     instance_name,
@@ -147,11 +160,14 @@ impl OutlierDetector {
     }
 
     /// Adds an event listener for recovery events.
+    ///
+    /// Listeners run after the detector's lock is released, so they may call
+    /// back into the detector.
     pub fn on_recovery<F>(self, f: F) -> Self
     where
         F: Fn(&str, Duration) + Send + Sync + 'static,
     {
-        self.inner.lock().unwrap().event_listeners.add(
+        Arc::make_mut(&mut self.lock().event_listeners).add(
             tower_resilience_core::events::FnListener::new(move |event| {
                 if let OutlierDetectionEvent::Recovered {
                     instance_name,
@@ -186,7 +202,7 @@ impl OutlierDetector {
         strategy: Arc<dyn EjectionStrategy>,
     ) {
         let name = name.into();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.instances.insert(
             name,
             InstanceState {
@@ -201,7 +217,7 @@ impl OutlierDetector {
 
     /// Records a successful call for the named instance.
     pub fn record_success(&self, name: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         if let Some(instance) = inner.instances.get_mut(name) {
             instance.strategy.record_success();
         }
@@ -211,7 +227,7 @@ impl OutlierDetector {
     ///
     /// Returns `true` if the instance was ejected as a result.
     pub fn record_failure(&self, name: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
 
         let (should_eject, failure_count) = {
             if let Some(instance) = inner.instances.get(name) {
@@ -246,7 +262,7 @@ impl OutlierDetector {
                 instance_name: name.to_string(),
                 current_ejection_percent: (currently_ejected as f64 / total as f64) * 100.0,
             };
-            inner.event_listeners.emit(&event);
+            let listeners = Arc::clone(&inner.event_listeners);
 
             #[cfg(feature = "tracing")]
             debug!(
@@ -259,6 +275,8 @@ impl OutlierDetector {
             counter!("outlier_ejection_skipped_total", "outlier" => inner.pattern_name.clone())
                 .increment(1);
 
+            drop(inner);
+            listeners.emit(&event);
             return false;
         }
 
@@ -283,7 +301,7 @@ impl OutlierDetector {
             consecutive_errors: failure_count,
             ejection_duration,
         };
-        inner.event_listeners.emit(&event);
+        let listeners = Arc::clone(&inner.event_listeners);
 
         #[cfg(feature = "tracing")]
         warn!(
@@ -301,6 +319,8 @@ impl OutlierDetector {
                 .set(ejected_instances as f64);
         }
 
+        drop(inner);
+        listeners.emit(&event);
         true
     }
 
@@ -317,7 +337,7 @@ impl OutlierDetector {
     ///
     /// Handles automatic recovery like [`is_ejected`](Self::is_ejected).
     pub(crate) fn ejection_remaining(&self, name: &str) -> Option<Duration> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
 
         let remaining = {
             let instance = inner.instances.get(name)?;
@@ -347,7 +367,7 @@ impl OutlierDetector {
                 instance_name: name.to_string(),
                 ejected_duration,
             };
-            inner.event_listeners.emit(&event);
+            let listeners = Arc::clone(&inner.event_listeners);
 
             #[cfg(feature = "tracing")]
             info!(
@@ -365,6 +385,9 @@ impl OutlierDetector {
                 gauge!("outlier_ejected_instances", "outlier" => pattern_name)
                     .set(ejected_instances as f64);
             }
+
+            drop(inner);
+            listeners.emit(&event);
         }
 
         remaining
@@ -372,23 +395,17 @@ impl OutlierDetector {
 
     /// Returns the number of currently ejected instances.
     pub fn ejected_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap()
-            .instances
-            .values()
-            .filter(|i| i.ejected)
-            .count()
+        self.lock().instances.values().filter(|i| i.ejected).count()
     }
 
     /// Returns the total number of registered instances.
     pub fn instance_count(&self) -> usize {
-        self.inner.lock().unwrap().instances.len()
+        self.lock().instances.len()
     }
 
     /// Returns the pattern name.
     pub fn pattern_name(&self) -> String {
-        self.inner.lock().unwrap().pattern_name.clone()
+        self.lock().pattern_name.clone()
     }
 
     fn compute_ejection_duration(
