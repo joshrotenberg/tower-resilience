@@ -1,3 +1,55 @@
+# Migrating from 0.14 to 0.15
+
+Version 0.15 is a pre-1.0 minor release. It fixes faults in most layers, and a
+few of those fixes change what existing code observes. One is a source break.
+
+## Source break: `Cache` needs a `Clone` inner service
+
+`impl Service for Cache<S, ..>` now requires `S: Clone`. On a cache hit the
+inner service was polled ready but is never called, and the only way to give
+back what readiness reserved (a concurrency permit, a rate-limit token) is to
+replace the readied service with a fresh clone.
+
+Most stacks already satisfy the bound. If the inner service is not `Clone`
+(for example `tower::util::BoxService`), wrap it in
+`tower::util::BoxCloneService` or `tower::buffer::Buffer`.
+
+## Configuration that is now rejected
+
+| Crate | Configuration | Error from `build()` / `new()` |
+| --- | --- | --- |
+| `circuitbreaker` | `permitted_calls_in_half_open(0)` | `CircuitBreakerConfigError::ZeroPermittedCallsInHalfOpen` |
+| `adaptive` | `min_limit(0)` on `Aimd` | `AimdConfigError::ZeroMinLimit` |
+| `adaptive` | `min_limit(0)` on `Vegas` | `VegasConfigError::ZeroMinLimit` |
+| `adaptive` | `min_limit(0)` on `Gradient2` | `Gradient2ConfigError::ZeroMinLimit` |
+
+All four enums are `#[non_exhaustive]`, so the new variants do not break
+existing matches. `core::aimd::AimdController` still accepts a minimum of
+zero, which the retry budget uses.
+
+## Behaviour changes
+
+| Crate | Before | 0.15 |
+| --- | --- | --- |
+| `circuitbreaker` | A count-based window counted every call since the last state change | Rates cover the last `sliding_window_size` calls only, so a breaker with a long healthy history opens as soon as the recent window crosses the threshold |
+| `circuitbreaker` | A time-based breaker could stay half-open when probes were spread over more than the window | Half-open counts successful probes since it began |
+| `circuitbreaker` | A call that finished after a state change could close or re-open the circuit | Such a result still emits events and call metrics, but is not counted in the window and cannot cause a transition |
+| `circuitbreaker` | Backpressure waiters woke only after `wait_duration_in_open` | They wake on every transition, including `force_closed()` and `reset()` |
+| `circuitbreaker` | A time-based window dropped each call at its exact age | The window is 100 buckets; a call can count for up to 1% of the window longer, never shorter |
+| `circuitbreaker`, `reconnect` | State gauges stayed at 1 for every state seen | The gauge for the state being left is set to 0 |
+| `outlier` | Ejection time doubled without limit | Capped at 300 s by default (or at `base_ejection_duration` if that is longer). Set `max_ejection_duration` to choose another cap |
+| `outlier` | `poll_ready` on an ejected instance woke itself in a loop | It waits on a Tokio timer, so backpressure mode needs a Tokio runtime with the time driver. The crate now depends on `tokio` (`time`) |
+| `outlier` | Listeners ran under the detector lock | They run after the lock is released, so listeners for different events may run concurrently |
+| `hedge` | In latency mode a hedge was still sent after the primary had failed | No further hedge is sent; with none in flight the error is returned at once. `HedgeEvent::AllFailed.attempts` reports the attempts made |
+| `adaptive` | AIMD raised the limit on every fast success | Under the adaptive service it raises the limit only when at least half of it is in flight |
+| `adaptive` | Vegas kept the lowest latency ever seen as its baseline | The baseline follows the last 500 to 1,000 samples; zero-latency samples are ignored |
+| `ratelimiter` | In backpressure mode a service dropped after `Ready` and before `call` consumed a permit | `poll_ready` reserves the permit, `call` spends it, and dropping the service returns it |
+| `ratelimiter` | A very large `refresh_period` panicked | The wait saturates and the call is rate limited |
+| `timelimiter` | In non-cancelling mode a panic in the inner call was reported as a timeout | The panic is resumed in the caller |
+| `healthcheck` | A zero interval stopped checking; a panicking checker left a stale status | An interval under 1 ms is treated as 1 ms; a panic counts as a failed check |
+| `router` | `Random` picked routes in a fixed alternating pattern | Picks are independent. The sequence is still the same on every run |
+| `cache` | LFU evicted an arbitrary entry among those with the same access count | It evicts the oldest inserted of them |
+
 # Migrating from 0.12 to 0.13
 
 Version 0.13 is a pre-1.0 minor release with intentional source-breaking

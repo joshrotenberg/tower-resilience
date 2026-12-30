@@ -150,7 +150,7 @@
 //! - **[Pattern Guides](patterns)** - Detailed guides for each pattern with examples and anti-patterns
 //! - **[Composition Guide](composition)** - How to combine patterns effectively
 //! - **[Use Cases](use_cases)** - Real-world scenarios and recommendations
-//! - **[0.12 to 0.13 Migration](migration)** - Required source changes for the 0.13 release
+//! - **[Migration guide](migration)** - Source and behaviour changes in the 0.15 and 0.13 releases
 //!
 //! ## Observability
 //!

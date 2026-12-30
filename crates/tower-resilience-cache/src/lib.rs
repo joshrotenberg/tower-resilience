@@ -76,6 +76,12 @@ use tracing::{debug, info};
 /// the inner service.
 ///
 /// Responses must implement `Clone` to be cacheable.
+///
+/// The inner service must implement `Clone` too. On a cache hit the inner
+/// service was polled ready but is not called, so `Cache` replaces it with a
+/// fresh clone to give back whatever readiness reserved (a concurrency
+/// permit, a rate-limit token). Wrap a non-`Clone` service in
+/// `tower::util::BoxCloneService` or `tower::buffer::Buffer`.
 pub struct Cache<S, Req, K, Resp> {
     inner: S,
     config: Arc<CacheConfig<Req, K>>,
