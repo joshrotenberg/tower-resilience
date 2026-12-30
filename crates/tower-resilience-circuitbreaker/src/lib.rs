@@ -791,15 +791,15 @@ where
                 );
             }
 
-            let (permitted, half_open_permit) = if reject_without_inner {
+            let (permitted, half_open_permit, generation) = if reject_without_inner {
                 let circuit = circuit.lock().await;
                 circuit.record_rejection(&config);
-                (false, None)
+                (false, None, 0)
             } else {
                 let mut circuit = circuit.lock().await;
                 match circuit.try_acquire(&config) {
-                    Admission::Admitted(permit) => (true, permit),
-                    Admission::Rejected => (false, None),
+                    Admission::Admitted { permit, generation } => (true, permit, generation),
+                    Admission::Rejected => (false, None, 0),
                 }
             };
 
@@ -829,16 +829,14 @@ where
             let result = inner.call(req).await;
             let duration = start.elapsed();
 
+            // A result from a call admitted before the last state change is
+            // stale and does not drive a transition; see `record_outcome`.
+            let is_failure = config.failure_classifier.classify(&result);
             let mut circuit = circuit.lock().await;
-            if config.failure_classifier.classify(&result) {
-                circuit.record_failure(&config, duration);
-            } else {
-                circuit.record_success(&config, duration);
-            }
+            circuit.record_outcome(&config, generation, is_failure, duration);
             drop(circuit);
 
-            // The probe's outcome is now recorded via `success_count` /
-            // `failure_count`. Permanently consume its half-open
+            // The probe's outcome is now recorded. Permanently consume its half-open
             // reservation so the slot cannot also be returned to the pool.
             // If this future is dropped before reaching this point
             // (cancellation), `half_open_permit` -- still `Some` -- drops
@@ -1023,15 +1021,15 @@ where
                 );
             }
 
-            let (permitted, half_open_permit) = if reject_without_inner {
+            let (permitted, half_open_permit, generation) = if reject_without_inner {
                 let circuit = circuit.lock().await;
                 circuit.record_rejection(&config);
-                (false, None)
+                (false, None, 0)
             } else {
                 let mut circuit = circuit.lock().await;
                 match circuit.try_acquire(&config) {
-                    Admission::Admitted(permit) => (true, permit),
-                    Admission::Rejected => (false, None),
+                    Admission::Admitted { permit, generation } => (true, permit, generation),
+                    Admission::Rejected => (false, None, 0),
                 }
             };
 
@@ -1067,12 +1065,11 @@ where
             let result = inner.call(req).await;
             let duration = start.elapsed();
 
+            // A result from a call admitted before the last state change is
+            // stale and does not drive a transition; see `record_outcome`.
+            let is_failure = config.failure_classifier.classify(&result);
             let mut circuit = circuit.lock().await;
-            if config.failure_classifier.classify(&result) {
-                circuit.record_failure(&config, duration);
-            } else {
-                circuit.record_success(&config, duration);
-            }
+            circuit.record_outcome(&config, generation, is_failure, duration);
             drop(circuit);
 
             // See `CircuitBreaker::call` for why this permanently consumes

@@ -134,3 +134,111 @@ async fn half_open_closes_when_probes_outlast_time_window() {
         "three successful probes close the circuit whatever their age"
     );
 }
+
+/// A service whose calls complete when the test sends their result.
+type Gate = tokio::sync::oneshot::Receiver<Result<(), &'static str>>;
+
+fn gated() -> impl Service<
+    Gate,
+    Response = (),
+    Error = &'static str,
+    Future = impl Future<Output = Result<(), &'static str>> + Send,
+> + Clone
++ Send {
+    tower::service_fn(|gate: Gate| async move { gate.await.unwrap_or(Err("gate dropped")) })
+}
+
+/// A failure from a call admitted while closed must not re-open a half-open
+/// circuit or restart its open timer.
+#[tokio::test]
+async fn stale_failure_does_not_reopen_half_open_circuit() {
+    let layer = CircuitBreakerLayer::builder()
+        .failure_rate_threshold(0.5)
+        .sliding_window_size(2)
+        .minimum_number_of_calls(2)
+        .wait_duration_in_open(Duration::from_millis(50))
+        .permitted_calls_in_half_open(2)
+        .build()
+        .unwrap();
+    let mut breaker = layer.layer(gated());
+
+    // A slow call is admitted while the circuit is closed.
+    let (slow_tx, slow_rx) = tokio::sync::oneshot::channel();
+    let slow = tokio::spawn(breaker.call(slow_rx));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    for _ in 0..2 {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(Err("boom")).unwrap();
+        let _ = breaker.call(rx).await;
+    }
+    assert_eq!(breaker.state().await, CircuitState::Open);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // First of two probes succeeds.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tx.send(Ok(())).unwrap();
+    breaker.call(rx).await.unwrap();
+    assert_eq!(breaker.state().await, CircuitState::HalfOpen);
+
+    // The slow call from before the trip now fails.
+    slow_tx.send(Err("late")).unwrap();
+    assert!(slow.await.unwrap().is_err());
+    assert_eq!(
+        breaker.state().await,
+        CircuitState::HalfOpen,
+        "a stale failure must not re-open the circuit"
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tx.send(Ok(())).unwrap();
+    breaker.call(rx).await.unwrap();
+    assert_eq!(breaker.state().await, CircuitState::Closed);
+}
+
+/// A success from a call admitted while closed must not count as a half-open
+/// probe.
+#[tokio::test]
+async fn stale_success_does_not_close_half_open_circuit() {
+    let layer = CircuitBreakerLayer::builder()
+        .failure_rate_threshold(0.5)
+        .sliding_window_size(2)
+        .minimum_number_of_calls(2)
+        .wait_duration_in_open(Duration::from_millis(50))
+        .permitted_calls_in_half_open(1)
+        .build()
+        .unwrap();
+    let mut breaker = layer.layer(gated());
+
+    let (slow_tx, slow_rx) = tokio::sync::oneshot::channel();
+    let slow = tokio::spawn(breaker.call(slow_rx));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    for _ in 0..2 {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(Err("boom")).unwrap();
+        let _ = breaker.call(rx).await;
+    }
+    assert_eq!(breaker.state().await, CircuitState::Open);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // The only probe is admitted and still in flight.
+    let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
+    let probe = tokio::spawn(breaker.call(probe_rx));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(breaker.state().await, CircuitState::HalfOpen);
+
+    // The slow call from before the trip now succeeds.
+    slow_tx.send(Ok(())).unwrap();
+    slow.await.unwrap().unwrap();
+    assert_eq!(
+        breaker.state().await,
+        CircuitState::HalfOpen,
+        "a stale success must not close the circuit"
+    );
+
+    // The probe decides: it fails, so the circuit re-opens.
+    probe_tx.send(Err("boom")).unwrap();
+    assert!(probe.await.unwrap().is_err());
+    assert_eq!(breaker.state().await, CircuitState::Open);
+}
