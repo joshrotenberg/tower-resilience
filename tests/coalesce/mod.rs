@@ -5,9 +5,11 @@
 //! - **integration**: Basic integration tests verifying core functionality
 //! - **concurrency**: Tests for concurrent request coalescing
 //! - **errors**: Tests for error propagation to all waiters
+//! - **waiters**: Tests for how waiters are polled and woken
 
 mod concurrency;
 mod integration;
+mod waiters;
 
 use std::fmt;
 
