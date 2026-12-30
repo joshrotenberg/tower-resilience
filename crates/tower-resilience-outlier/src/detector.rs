@@ -303,22 +303,31 @@ impl OutlierDetector {
     /// Also handles automatic recovery: if the ejection duration has elapsed,
     /// the instance is recovered and this returns `false`.
     pub fn is_ejected(&self, name: &str) -> bool {
+        self.ejection_remaining(name).is_some()
+    }
+
+    /// Returns how long the named instance stays ejected, or `None` if it is
+    /// not ejected.
+    ///
+    /// Handles automatic recovery like [`is_ejected`](Self::is_ejected).
+    pub(crate) fn ejection_remaining(&self, name: &str) -> Option<Duration> {
         let mut inner = self.inner.lock().unwrap();
 
-        let should_recover = if let Some(instance) = inner.instances.get(name) {
+        let remaining = {
+            let instance = inner.instances.get(name)?;
             if !instance.ejected {
-                return false;
+                return None;
             }
-            if let Some(ejected_at) = instance.ejected_at {
-                ejected_at.elapsed() >= instance.ejection_duration
-            } else {
-                false
+            match instance.ejected_at {
+                Some(ejected_at) => instance
+                    .ejection_duration
+                    .checked_sub(ejected_at.elapsed())
+                    .filter(|remaining| !remaining.is_zero()),
+                None => Some(instance.ejection_duration),
             }
-        } else {
-            return false;
         };
 
-        if should_recover {
+        if remaining.is_none() {
             let instance = inner.instances.get_mut(name).unwrap();
             let ejected_duration = instance.ejected_at.map(|t| t.elapsed()).unwrap_or_default();
             instance.ejected = false;
@@ -350,11 +359,9 @@ impl OutlierDetector {
                 gauge!("outlier_ejected_instances", "outlier" => pattern_name)
                     .set(ejected_instances as f64);
             }
-
-            return false;
         }
 
-        true
+        remaining
     }
 
     /// Returns the number of currently ejected instances.

@@ -7,6 +7,7 @@ use pin_project_lite::pin_project;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use tokio::time::{Instant, Sleep};
 use tower::Service;
 use tower_resilience_core::classifier::FailureClassifier;
 
@@ -18,17 +19,25 @@ use tower_resilience_core::classifier::FailureClassifier;
 /// # Backpressure vs Error Mode
 ///
 /// - **Backpressure (default)**: `poll_ready()` returns `Pending` when ejected,
-///   causing Tower load balancers to route around this instance.
+///   causing Tower load balancers to route around this instance. The task is
+///   woken by a Tokio timer when the ejection ends, so `poll_ready()` must be
+///   called within a Tokio runtime with the time driver enabled.
 /// - **Error mode**: `call()` returns `OutlierDetectionError::Ejected`.
 pub struct OutlierDetectionService<S, C> {
     inner: S,
     config: OutlierDetectionConfig<C>,
+    /// Timer for the end of the current ejection (backpressure mode only).
+    recovery: Option<Pin<Box<Sleep>>>,
 }
 
 impl<S, C> OutlierDetectionService<S, C> {
     /// Creates a new `OutlierDetectionService`.
     pub(crate) fn new(inner: S, config: OutlierDetectionConfig<C>) -> Self {
-        Self { inner, config }
+        Self {
+            inner,
+            config,
+            recovery: None,
+        }
     }
 
     /// Returns the name of this instance.
@@ -62,6 +71,7 @@ impl<S: Clone, C: Clone> Clone for OutlierDetectionService<S, C> {
         Self {
             inner: self.inner.clone(),
             config: self.config.clone(),
+            recovery: None,
         }
     }
 }
@@ -76,13 +86,28 @@ where
     type Future = OutlierDetectionFuture<S::Future, C>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        // In backpressure mode, return Pending when ejected
-        if self.config.backpressure && self.config.detector.is_ejected(&self.config.instance_name) {
-            // We need to register a waker. Since recovery is timer-based,
-            // we'll wake on the next poll cycle. The load balancer will
-            // try other backends in the meantime.
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
+        // In backpressure mode, return Pending while ejected. Recovery is
+        // timer-based, so the waker is registered with a timer set to the end
+        // of the ejection. The load balancer tries other backends meanwhile.
+        if self.config.backpressure {
+            while let Some(remaining) = self
+                .config
+                .detector
+                .ejection_remaining(&self.config.instance_name)
+            {
+                let deadline = Instant::now() + remaining;
+                let timer = match &mut self.recovery {
+                    Some(timer) => {
+                        timer.as_mut().reset(deadline);
+                        timer
+                    }
+                    slot => slot.insert(Box::pin(tokio::time::sleep_until(deadline))),
+                };
+                if timer.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+            self.recovery = None;
         }
 
         // Check inner service readiness
