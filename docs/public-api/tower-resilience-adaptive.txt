@@ -44,6 +44,7 @@ pub tower_resilience_adaptive::Gradient2ConfigError::MinExceedsMax
 pub tower_resilience_adaptive::Gradient2ConfigError::MinExceedsMax::max_limit: usize
 pub tower_resilience_adaptive::Gradient2ConfigError::MinExceedsMax::min_limit: usize
 pub tower_resilience_adaptive::Gradient2ConfigError::ZeroLongWindow
+pub tower_resilience_adaptive::Gradient2ConfigError::ZeroMinLimit
 pub tower_resilience_adaptive::Gradient2ConfigError::ZeroWarmupSamples
 impl core::clone::Clone for tower_resilience_adaptive::Gradient2ConfigError
 pub fn tower_resilience_adaptive::Gradient2ConfigError::clone(&self) -> tower_resilience_adaptive::Gradient2ConfigError
@@ -67,6 +68,7 @@ impl core::panic::unwind_safe::UnwindSafe for tower_resilience_adaptive::Gradien
 pub tower_resilience_adaptive::VegasConfigError::MinExceedsMax
 pub tower_resilience_adaptive::VegasConfigError::MinExceedsMax::max_limit: usize
 pub tower_resilience_adaptive::VegasConfigError::MinExceedsMax::min_limit: usize
+pub tower_resilience_adaptive::VegasConfigError::ZeroMinLimit
 impl core::clone::Clone for tower_resilience_adaptive::VegasConfigError
 pub fn tower_resilience_adaptive::VegasConfigError::clone(&self) -> tower_resilience_adaptive::VegasConfigError
 impl core::cmp::Eq for tower_resilience_adaptive::VegasConfigError

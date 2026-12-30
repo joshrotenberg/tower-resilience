@@ -6,6 +6,7 @@ pub tower_resilience_core::aimd::AimdConfigError::MinExceedsMax
 pub tower_resilience_core::aimd::AimdConfigError::MinExceedsMax::max_limit: usize
 pub tower_resilience_core::aimd::AimdConfigError::MinExceedsMax::min_limit: usize
 pub tower_resilience_core::aimd::AimdConfigError::ZeroIncrease
+pub tower_resilience_core::aimd::AimdConfigError::ZeroMinLimit
 impl core::clone::Clone for tower_resilience_core::aimd::AimdConfigError
 pub fn tower_resilience_core::aimd::AimdConfigError::clone(&self) -> tower_resilience_core::aimd::AimdConfigError
 impl core::cmp::PartialEq for tower_resilience_core::aimd::AimdConfigError

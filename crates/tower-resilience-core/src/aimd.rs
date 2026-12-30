@@ -47,6 +47,11 @@ pub struct AimdConfig {
     /// Initial limit value.
     pub initial_limit: usize,
     /// Minimum limit (floor).
+    ///
+    /// Zero is accepted here: the controller raises a limit of zero again on
+    /// the next success. A caller that admits work only while the limit is
+    /// above zero never sees that success, so it must reject a zero floor
+    /// itself (see [`AimdConfigError::ZeroMinLimit`]).
     pub min_limit: usize,
     /// Maximum limit (ceiling).
     pub max_limit: usize,
@@ -146,6 +151,14 @@ pub enum AimdConfigError {
     /// `increase_by` is zero, which would make the additive increase a no-op.
     #[error("increase_by must be greater than zero")]
     ZeroIncrease,
+    /// `min_limit` is zero where the limit gates admission. A limit of zero
+    /// admits nothing, so no success could ever raise it again.
+    ///
+    /// [`AimdConfig::validate`] does not return this; it is returned by
+    /// callers that cannot recover from a limit of zero, such as the adaptive
+    /// concurrency limiter.
+    #[error("min_limit must be greater than zero")]
+    ZeroMinLimit,
     /// `decrease_factor` is not finite, or not in the range `[0.0, 1.0)`.
     #[error("decrease_factor ({0}) must be finite and in the range [0.0, 1.0)")]
     InvalidDecreaseFactor(f64),
@@ -515,6 +528,20 @@ mod tests {
             let err = AimdController::new(config).unwrap_err();
             assert!(matches!(err, AimdConfigError::InvalidDecreaseFactor(_)));
         }
+    }
+
+    #[test]
+    fn test_zero_min_limit_is_accepted_and_recovers_on_success() {
+        let config = AimdConfig::default()
+            .with_min_limit(0)
+            .with_decrease_factor(0.0);
+        let controller = AimdController::new(config).unwrap();
+
+        controller.record_failure();
+        assert_eq!(controller.limit(), 0);
+
+        controller.record_success();
+        assert_eq!(controller.limit(), 1);
     }
 
     #[test]

@@ -61,8 +61,13 @@ impl Aimd {
     /// # Errors
     ///
     /// Returns [`AimdConfigError`] if `config` is invalid (see
-    /// [`AimdConfig::validate`](tower_resilience_core::aimd::AimdConfig::validate)).
+    /// [`AimdConfig::validate`](tower_resilience_core::aimd::AimdConfig::validate)),
+    /// or [`AimdConfigError::ZeroMinLimit`] if `min_limit` is zero: a limit of
+    /// zero admits no requests, so nothing could ever raise it again.
     pub fn new(config: AimdConfig, latency_threshold: Duration) -> Result<Self, AimdConfigError> {
+        if config.min_limit == 0 {
+            return Err(AimdConfigError::ZeroMinLimit);
+        }
         Ok(Self {
             controller: AimdController::new(config)?,
             latency_threshold,
@@ -137,7 +142,7 @@ impl AimdBuilder {
         self
     }
 
-    /// Set the minimum concurrency limit.
+    /// Set the minimum concurrency limit. Must be at least 1.
     pub fn min_limit(mut self, limit: usize) -> Self {
         self.min_limit = limit;
         self
@@ -174,7 +179,7 @@ impl AimdBuilder {
     /// # Errors
     ///
     /// Returns [`AimdConfigError`] if the configuration is invalid:
-    /// `min_limit` exceeds `max_limit`, `increase_by` is zero, or
+    /// `min_limit` is zero or exceeds `max_limit`, `increase_by` is zero, or
     /// `decrease_factor` is not finite or not in `[0.0, 1.0)`.
     pub fn build(self) -> Result<Aimd, AimdConfigError> {
         let config = AimdConfig::new()
@@ -232,8 +237,9 @@ impl Vegas {
     ///
     /// # Errors
     ///
-    /// Returns [`VegasConfigError::MinExceedsMax`] if `min_limit` is greater
-    /// than `max_limit`.
+    /// Returns [`VegasConfigError::ZeroMinLimit`] if `min_limit` is zero, or
+    /// [`VegasConfigError::MinExceedsMax`] if `min_limit` is greater than
+    /// `max_limit`.
     pub fn new(
         initial_limit: usize,
         min_limit: usize,
@@ -241,6 +247,9 @@ impl Vegas {
         alpha: usize,
         beta: usize,
     ) -> Result<Self, VegasConfigError> {
+        if min_limit == 0 {
+            return Err(VegasConfigError::ZeroMinLimit);
+        }
         if min_limit > max_limit {
             return Err(VegasConfigError::MinExceedsMax {
                 min_limit,
@@ -411,7 +420,7 @@ impl VegasBuilder {
         self
     }
 
-    /// Set the minimum concurrency limit.
+    /// Set the minimum concurrency limit. Must be at least 1.
     pub fn min_limit(mut self, limit: usize) -> Self {
         self.min_limit = limit;
         self
@@ -443,8 +452,9 @@ impl VegasBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`VegasConfigError::MinExceedsMax`] if `min_limit` is greater
-    /// than `max_limit`.
+    /// Returns [`VegasConfigError::ZeroMinLimit`] if `min_limit` is zero, or
+    /// [`VegasConfigError::MinExceedsMax`] if `min_limit` is greater than
+    /// `max_limit`.
     pub fn build(self) -> Result<Vegas, VegasConfigError> {
         Vegas::new(
             self.initial_limit,
@@ -469,6 +479,10 @@ pub enum VegasConfigError {
         /// Configured maximum limit.
         max_limit: usize,
     },
+    /// `min_limit` is zero. A limit of zero admits no requests, so nothing
+    /// could ever raise it again.
+    #[error("min_limit must be greater than zero")]
+    ZeroMinLimit,
 }
 
 /// Algorithm selection enum for the adaptive limiter.
@@ -732,11 +746,11 @@ mod config_error_tests {
         assert!(result.is_ok());
     }
 
-    /// Table-driven: `min_limit` values at or below `max_limit` must all be
-    /// accepted.
+    /// Table-driven: non-zero `min_limit` values at or below `max_limit` must
+    /// all be accepted.
     #[test]
     fn vegas_valid_bounds_are_accepted() {
-        for (min, max) in [(1, 100), (10, 10), (0, 1)] {
+        for (min, max) in [(1, 100), (10, 10), (1, 1)] {
             let result = Vegas::builder().min_limit(min).max_limit(max).build();
             assert!(
                 result.is_ok(),

@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tower::{Service, ServiceBuilder, ServiceExt};
 use tower_resilience_adaptive::{
-    AdaptiveLimiterLayer, Aimd, Algorithm, ConcurrencyAlgorithm, Gradient2, Vegas,
+    AdaptiveLimiterLayer, Aimd, AimdConfigError, Algorithm, ConcurrencyAlgorithm, Gradient2,
+    Gradient2ConfigError, Vegas, VegasConfigError,
 };
+use tower_resilience_core::aimd::AimdConfig;
 
 #[tokio::test]
 async fn test_aimd_limit_increases_on_fast_responses() {
@@ -313,4 +315,68 @@ fn test_gradient2_recovers_from_one_unusually_fast_sample() {
         "limit should not stay depressed after one fast sample, got {}",
         gradient2.limit()
     );
+}
+
+#[test]
+fn test_zero_min_limit_is_rejected_by_every_algorithm() {
+    assert!(matches!(
+        Aimd::builder().min_limit(0).build(),
+        Err(AimdConfigError::ZeroMinLimit)
+    ));
+    assert!(matches!(
+        Aimd::new(
+            AimdConfig::new().with_min_limit(0),
+            Duration::from_millis(100)
+        ),
+        Err(AimdConfigError::ZeroMinLimit)
+    ));
+    assert!(matches!(
+        Vegas::builder().min_limit(0).build(),
+        Err(VegasConfigError::ZeroMinLimit)
+    ));
+    assert!(matches!(
+        Vegas::new(10, 0, 100, 3, 6),
+        Err(VegasConfigError::ZeroMinLimit)
+    ));
+    assert!(matches!(
+        Gradient2::builder().min_limit(0).build(),
+        Err(Gradient2ConfigError::ZeroMinLimit)
+    ));
+}
+
+#[test]
+fn test_zero_max_limit_is_rejected_by_every_algorithm() {
+    assert!(Aimd::builder().max_limit(0).build().is_err());
+    assert!(Vegas::builder().max_limit(0).build().is_err());
+    assert!(Gradient2::builder().max_limit(0).build().is_err());
+
+    assert!(Aimd::builder().min_limit(0).max_limit(0).build().is_err());
+    assert!(Vegas::builder().min_limit(0).max_limit(0).build().is_err());
+    assert!(
+        Gradient2::builder()
+            .min_limit(0)
+            .max_limit(0)
+            .build()
+            .is_err()
+    );
+}
+
+#[test]
+fn test_zero_initial_limit_never_gives_a_working_limit_of_zero() {
+    let aimd = Aimd::builder()
+        .initial_limit(0)
+        .decrease_factor(0.0)
+        .build()
+        .unwrap();
+    let vegas = Vegas::builder().initial_limit(0).build().unwrap();
+    let gradient2 = Gradient2::builder().initial_limit(0).build().unwrap();
+
+    let algorithms: [&dyn ConcurrencyAlgorithm; 3] = [&aimd, &vegas, &gradient2];
+    for algorithm in algorithms {
+        assert_eq!(algorithm.limit(), 1);
+        for _ in 0..10 {
+            algorithm.record_failure();
+        }
+        assert_eq!(algorithm.limit(), 1);
+    }
 }
