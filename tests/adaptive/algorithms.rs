@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tower::{Service, ServiceBuilder, ServiceExt};
 use tower_resilience_adaptive::{
-    AdaptiveLimiterLayer, Aimd, Algorithm, ConcurrencyAlgorithm, Vegas,
+    AdaptiveLimiterLayer, Aimd, Algorithm, ConcurrencyAlgorithm, Gradient2, Vegas,
 };
 
 #[tokio::test]
@@ -248,4 +248,69 @@ async fn test_aimd_slow_response_decreases_limit() {
     }
 
     // Service should still work, just with adjusted limit
+}
+
+#[test]
+fn test_vegas_recovers_from_one_unusually_fast_sample() {
+    let vegas = Vegas::builder()
+        .initial_limit(20)
+        .min_limit(1)
+        .max_limit(100)
+        .build()
+        .unwrap();
+
+    // One outlier (cache hit, empty reply) far below the normal latency.
+    vegas.record_success(Duration::from_micros(10));
+    for _ in 0..2000 {
+        vegas.record_success(Duration::from_millis(10));
+    }
+
+    assert!(
+        vegas.limit() >= 20,
+        "limit should recover once the fast sample ages out, got {}",
+        vegas.limit()
+    );
+}
+
+#[test]
+fn test_vegas_zero_latency_sample_does_not_freeze_limit() {
+    let vegas = Vegas::builder()
+        .initial_limit(20)
+        .min_limit(1)
+        .max_limit(100)
+        .build()
+        .unwrap();
+
+    vegas.record_success(Duration::ZERO);
+    for _ in 0..100 {
+        vegas.record_success(Duration::from_millis(10));
+    }
+
+    assert!(
+        vegas.limit() > 20,
+        "steady latency should still raise the limit after a 0 ns sample, got {}",
+        vegas.limit()
+    );
+}
+
+#[test]
+fn test_gradient2_recovers_from_one_unusually_fast_sample() {
+    let gradient2 = Gradient2::builder()
+        .initial_limit(20)
+        .min_limit(1)
+        .max_limit(100)
+        .build()
+        .unwrap();
+
+    gradient2.record_success_with_load(Duration::from_micros(10), 20);
+    gradient2.record_success_with_load(Duration::ZERO, 20);
+    for _ in 0..2000 {
+        gradient2.record_success_with_load(Duration::from_millis(10), gradient2.limit());
+    }
+
+    assert!(
+        gradient2.limit() >= 20,
+        "limit should not stay depressed after one fast sample, got {}",
+        gradient2.limit()
+    );
 }

@@ -195,6 +195,11 @@ impl AimdBuilder {
 /// the concurrency limit to maintain a target queue size.
 ///
 /// This is more stable than AIMD and avoids the sawtooth pattern.
+///
+/// The RTT baseline is the minimum over the most recent 500 to 1000 samples,
+/// not an all-time minimum, so a single unusually fast response or a lasting
+/// change in the backend's latency stops influencing the limit once it ages
+/// out. Samples with a latency of zero are ignored.
 pub struct Vegas {
     /// Current limit
     limit: AtomicUsize,
@@ -202,8 +207,12 @@ pub struct Vegas {
     min_limit: usize,
     /// Maximum limit
     max_limit: usize,
-    /// Minimum observed RTT (used as baseline)
+    /// Minimum observed RTT in the current baseline window
     min_rtt_nanos: AtomicU64,
+    /// Minimum observed RTT in the previous baseline window
+    prev_min_rtt_nanos: AtomicU64,
+    /// Samples per baseline window
+    baseline_window: usize,
     /// Alpha threshold - if queue estimate < alpha, increase
     alpha: usize,
     /// Beta threshold - if queue estimate > beta, decrease
@@ -244,6 +253,8 @@ impl Vegas {
             min_limit,
             max_limit,
             min_rtt_nanos: AtomicU64::new(u64::MAX),
+            prev_min_rtt_nanos: AtomicU64::new(u64::MAX),
+            baseline_window: 500,
             alpha,
             beta,
             smoothing: 0.5,
@@ -260,6 +271,14 @@ impl Vegas {
 
     fn update_rtt(&self, rtt: Duration) {
         let rtt_nanos = rtt.as_nanos() as u64;
+
+        // Start a new baseline window every `baseline_window` samples, keeping
+        // the window that just ended so the baseline never rests on one sample.
+        let samples = self.sample_count.fetch_add(1, Ordering::Relaxed);
+        if samples > 0 && samples % self.baseline_window == 0 {
+            let finished = self.min_rtt_nanos.swap(u64::MAX, Ordering::Relaxed);
+            self.prev_min_rtt_nanos.store(finished, Ordering::Relaxed);
+        }
 
         // Update minimum RTT
         let mut current_min = self.min_rtt_nanos.load(Ordering::Relaxed);
@@ -285,8 +304,6 @@ impl Vegas {
         };
         self.smoothed_rtt_nanos
             .store(new_smoothed, Ordering::Relaxed);
-
-        self.sample_count.fetch_add(1, Ordering::Relaxed);
     }
 
     fn adjust_limit(&self) {
@@ -295,7 +312,10 @@ impl Vegas {
             return;
         }
 
-        let min_rtt = self.min_rtt_nanos.load(Ordering::Relaxed);
+        let min_rtt = self
+            .min_rtt_nanos
+            .load(Ordering::Relaxed)
+            .min(self.prev_min_rtt_nanos.load(Ordering::Relaxed));
         let smoothed_rtt = self.smoothed_rtt_nanos.load(Ordering::Relaxed);
 
         if min_rtt == u64::MAX || min_rtt == 0 || smoothed_rtt == 0 {
@@ -329,6 +349,11 @@ impl Vegas {
 
 impl ConcurrencyAlgorithm for Vegas {
     fn record_success(&self, latency: Duration) {
+        // A zero latency carries no timing information and cannot serve as a
+        // baseline.
+        if latency.is_zero() {
+            return;
+        }
         self.update_rtt(latency);
         self.adjust_limit();
     }
