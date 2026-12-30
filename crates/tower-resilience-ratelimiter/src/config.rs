@@ -155,6 +155,8 @@ impl RateLimiterConfigBuilder {
     /// - `timeout_duration` is ignored (the service waits indefinitely; callers control
     ///   timeout externally)
     /// - `RateLimiterServiceError::RateLimited` is never returned
+    /// - a service that reported ready holds one permit until it is called; if it is
+    ///   dropped without a call, the permit goes back to the limiter
     ///
     /// Default: `false` (rejection mode)
     ///
