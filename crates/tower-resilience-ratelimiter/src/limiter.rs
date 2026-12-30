@@ -20,6 +20,16 @@ fn positive_wait(duration: Duration) -> Duration {
     duration.max(MIN_WAIT)
 }
 
+/// Converts seconds to a `Duration`, saturating where
+/// `Duration::from_secs_f64` would panic.
+fn saturating_secs(seconds: f64) -> Duration {
+    Duration::try_from_secs_f64(seconds).unwrap_or(if seconds > 0.0 {
+        Duration::MAX
+    } else {
+        Duration::ZERO
+    })
+}
+
 /// Fixed window rate limiter state.
 ///
 /// Resets all permits at fixed interval boundaries.
@@ -122,10 +132,11 @@ impl SlidingLogState {
 
         // No capacity - calculate when the oldest request will expire
         if let Some(&oldest) = self.request_log.front() {
+            // An expiry beyond the representable range never arrives.
             let time_until_slot = oldest
                 .checked_add(self.window_duration)
                 .map(|expiry| expiry.saturating_duration_since(now))
-                .unwrap_or(Duration::ZERO);
+                .unwrap_or(Duration::MAX);
 
             AcquireDecision::Wait(positive_wait(time_until_slot))
         } else {
@@ -243,7 +254,7 @@ impl SlidingCounterState {
         if previous == 0.0 {
             // No previous bucket contribution, need to wait for bucket rotation
             let remaining = self.bucket_duration.as_secs_f64() * (1.0 - current_ratio);
-            return positive_wait(Duration::from_secs_f64(remaining));
+            return positive_wait(saturating_secs(remaining));
         }
 
         // Admission requires a strict `weighted < limit`. Solve for the point
@@ -257,11 +268,11 @@ impl SlidingCounterState {
         } else if target_ratio >= 1.0 {
             // Need to wait for bucket rotation
             let remaining = self.bucket_duration.as_secs_f64() * (1.0 - current_ratio);
-            positive_wait(Duration::from_secs_f64(remaining).saturating_add(MIN_WAIT))
+            positive_wait(saturating_secs(remaining).saturating_add(MIN_WAIT))
         } else {
             let wait_ratio = target_ratio - current_ratio;
             positive_wait(
-                Duration::from_secs_f64(wait_ratio * self.bucket_duration.as_secs_f64())
+                saturating_secs(wait_ratio * self.bucket_duration.as_secs_f64())
                     .saturating_add(MIN_WAIT),
             )
         }
@@ -326,7 +337,7 @@ impl TokenBucketState {
 
         let missing_tokens = 1.0 - self.tokens;
         let seconds_per_token = self.refresh_period.as_secs_f64() / self.limit_for_period as f64;
-        AcquireDecision::Wait(positive_wait(Duration::from_secs_f64(
+        AcquireDecision::Wait(positive_wait(saturating_secs(
             missing_tokens * seconds_per_token,
         )))
     }
@@ -611,6 +622,15 @@ mod tests {
             AcquireDecision::Wait(duration) => duration,
             AcquireDecision::Acquired => panic!("expected the limiter to require a wait"),
         }
+    }
+
+    #[test]
+    fn saturating_secs_never_panics() {
+        assert_eq!(saturating_secs(1.5), Duration::from_millis(1500));
+        assert_eq!(saturating_secs(Duration::MAX.as_secs_f64()), Duration::MAX);
+        assert_eq!(saturating_secs(f64::INFINITY), Duration::MAX);
+        assert_eq!(saturating_secs(-1.0), Duration::ZERO);
+        assert_eq!(saturating_secs(f64::NAN), Duration::ZERO);
     }
 
     // ==================== Fixed Window Tests ====================
