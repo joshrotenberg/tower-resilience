@@ -241,6 +241,15 @@ impl<C> CircuitBreakerConfigBuilder<C> {
 
     /// Sets the number of permitted calls in the half-open state.
     ///
+    /// The circuit closes once this many probes have succeeded since it
+    /// became half-open, and re-opens on the first probe that fails. Must be
+    /// greater than zero; `build()` rejects `0`.
+    ///
+    /// A probe keeps its slot until it completes or its future is dropped.
+    /// There is no maximum time in half-open, so a probe that never finishes
+    /// keeps the circuit half-open. Put a timeout inside the circuit breaker
+    /// (for example a time limiter layer) if the inner service can hang.
+    ///
     /// Default: 1
     pub fn permitted_calls_in_half_open(mut self, n: usize) -> Self {
         self.permitted_calls_in_half_open = n;
@@ -879,6 +888,7 @@ impl<C> CircuitBreakerConfigBuilder<C> {
     /// - `failure_rate_threshold` is not finite or not in `(0.0, 1.0]`
     /// - `slow_call_rate_threshold` is not finite or not in `(0.0, 1.0]`
     /// - `sliding_window_size` is zero
+    /// - `permitted_calls_in_half_open` is zero
     pub fn build(self) -> Result<crate::layer::CircuitBreakerLayer<C>, CircuitBreakerConfigError> {
         let config = self.into_config()?;
         Ok(crate::layer::CircuitBreakerLayer::new(config))
@@ -973,6 +983,10 @@ impl<C> CircuitBreakerConfigBuilder<C> {
             return Err(CircuitBreakerConfigError::ZeroSlidingWindowSize);
         }
 
+        if self.permitted_calls_in_half_open == 0 {
+            return Err(CircuitBreakerConfigError::ZeroPermittedCallsInHalfOpen);
+        }
+
         Ok(CircuitBreakerConfig {
             failure_rate_threshold: self.failure_rate_threshold,
             sliding_window_type: self.sliding_window_type,
@@ -1017,6 +1031,10 @@ pub enum CircuitBreakerConfigError {
     /// `sliding_window_size` is zero, which can never accumulate any calls.
     #[error("sliding_window_size must be greater than zero")]
     ZeroSlidingWindowSize,
+    /// `permitted_calls_in_half_open` is zero, which would admit no probe
+    /// and leave the circuit unable to close once it has opened.
+    #[error("permitted_calls_in_half_open must be greater than zero")]
+    ZeroPermittedCallsInHalfOpen,
 }
 
 #[cfg(test)]
@@ -1031,6 +1049,17 @@ mod config_error_tests {
         assert_eq!(
             result.err().unwrap(),
             CircuitBreakerConfigError::ZeroSlidingWindowSize
+        );
+    }
+
+    #[test]
+    fn zero_permitted_calls_in_half_open_is_rejected() {
+        let result = CircuitBreakerConfigBuilder::<DefaultClassifier>::new()
+            .permitted_calls_in_half_open(0)
+            .build();
+        assert_eq!(
+            result.err().unwrap(),
+            CircuitBreakerConfigError::ZeroPermittedCallsInHalfOpen
         );
     }
 

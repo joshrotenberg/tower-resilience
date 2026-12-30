@@ -338,11 +338,11 @@ impl Circuit {
         if !config.manual_mode {
             match self.state {
                 CircuitState::HalfOpen => {
-                    let success_count = match config.sliding_window_type {
-                        SlidingWindowType::CountBased => self.half_open_successes,
-                        SlidingWindowType::TimeBased => self.time_based_stats().2,
-                    };
-                    if success_count >= config.permitted_calls_in_half_open {
+                    // Probe outcomes count from the start of the half-open
+                    // cycle whatever their age, so a time-based window
+                    // shorter than the gap between probes cannot keep the
+                    // circuit half-open.
+                    if self.half_open_successes >= config.permitted_calls_in_half_open {
                         self.transition_to(CircuitState::Closed, config);
                     }
                 }

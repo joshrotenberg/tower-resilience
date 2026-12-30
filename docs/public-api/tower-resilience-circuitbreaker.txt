@@ -11,6 +11,7 @@ pub tower_resilience_circuitbreaker::CircuitBreakerConfigError::InvalidFailureRa
 pub tower_resilience_circuitbreaker::CircuitBreakerConfigError::InvalidSlowCallRateThreshold(f64)
 pub tower_resilience_circuitbreaker::CircuitBreakerConfigError::MissingSlidingWindowDuration
 pub tower_resilience_circuitbreaker::CircuitBreakerConfigError::ZeroConsecutiveFailures
+pub tower_resilience_circuitbreaker::CircuitBreakerConfigError::ZeroPermittedCallsInHalfOpen
 pub tower_resilience_circuitbreaker::CircuitBreakerConfigError::ZeroSlidingWindowSize
 impl core::clone::Clone for tower_resilience_circuitbreaker::CircuitBreakerConfigError
 pub fn tower_resilience_circuitbreaker::CircuitBreakerConfigError::clone(&self) -> tower_resilience_circuitbreaker::CircuitBreakerConfigError
