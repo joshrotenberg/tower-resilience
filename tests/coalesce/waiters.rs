@@ -113,3 +113,45 @@ async fn waiters_are_woken_when_leader_is_cancelled() {
         assert!(matches!(result, Err(CoalesceError::LeaderCancelled)));
     }
 }
+
+#[tokio::test]
+async fn waiter_releases_inner_readiness() {
+    use tower::limit::ConcurrencyLimitLayer;
+
+    let service = tower::service_fn(|req: String| async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok::<_, TestError>(req)
+    });
+    let service = tower::ServiceBuilder::new()
+        .layer(CoalesceLayer::new(|req: &String| req.clone()))
+        .layer(ConcurrencyLimitLayer::new(2))
+        .service(service);
+
+    // The leader holds the first permit while its call is in flight.
+    let mut leader_svc = service.clone();
+    let leader = tokio::spawn(async move {
+        leader_svc
+            .ready()
+            .await
+            .unwrap()
+            .call("key".to_string())
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // The waiter reserves the second permit in `poll_ready` but never calls
+    // the inner service.
+    let mut waiter_svc = service.clone();
+    let waiter = waiter_svc.ready().await.unwrap().call("key".to_string());
+
+    // Another clone can use that permit while the waiter is still alive.
+    let mut other = service.clone();
+    tokio::time::timeout(Duration::from_millis(100), other.ready())
+        .await
+        .expect("waiter kept the inner service's readiness reservation")
+        .unwrap();
+
+    assert_eq!(waiter.await.unwrap(), "key");
+    assert_eq!(leader.await.unwrap().unwrap(), "key");
+    drop(waiter_svc);
+}

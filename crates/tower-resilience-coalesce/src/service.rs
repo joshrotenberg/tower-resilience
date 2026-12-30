@@ -244,6 +244,10 @@ where
             #[cfg(feature = "tracing")]
             debug!(coalesce = %name, "Request coalesced as waiter");
 
+            // The inner service is not called. Swap in a fresh clone so
+            // whatever `poll_ready` reserved on it is released.
+            self.inner = self.inner.clone();
+
             CoalesceFuture::Waiting { receiver, wake }
         } else {
             // We're the leader, execute the request
