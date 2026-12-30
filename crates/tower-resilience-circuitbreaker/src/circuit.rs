@@ -81,15 +81,26 @@ struct CallRecord {
     is_slow: bool,
 }
 
+/// Outcome of one call in the count-based sliding window.
+#[derive(Debug, Clone, Copy)]
+struct CountOutcome {
+    is_failure: bool,
+    is_slow: bool,
+}
+
 pub(crate) struct Circuit {
     state: CircuitState,
     state_atomic: std::sync::Arc<AtomicU8>,
     last_state_change: std::time::Instant,
-    // Count-based window tracking
+    // Count-based window tracking: the outcomes of the last
+    // `sliding_window_size` calls, oldest first, and their totals.
+    count_window: VecDeque<CountOutcome>,
     failure_count: usize,
     success_count: usize,
     total_count: usize,
     slow_call_count: usize,
+    // Successful probes since the circuit entered `HalfOpen`.
+    half_open_successes: usize,
     // Time-based window tracking
     call_records: VecDeque<CallRecord>,
     // FailureModel::ConsecutiveFailures tracking. Resets to 0 on every
@@ -124,10 +135,12 @@ impl Circuit {
             state: CircuitState::Closed,
             state_atomic,
             last_state_change: std::time::Instant::now(),
+            count_window: VecDeque::new(),
             failure_count: 0,
             success_count: 0,
             total_count: 0,
             slow_call_count: 0,
+            half_open_successes: 0,
             call_records: VecDeque::new(),
             consecutive_failures: 0,
             // No half-open cycle is active yet; `transition_to` allocates
@@ -181,6 +194,36 @@ impl Circuit {
         }
     }
 
+    /// Add an outcome to the count-based window, evicting the oldest
+    /// outcomes so the window never holds more than `window_size` calls.
+    fn push_count_outcome(&mut self, window_size: usize, outcome: CountOutcome) {
+        while self.count_window.len() >= window_size.max(1) {
+            let Some(evicted) = self.count_window.pop_front() else {
+                break;
+            };
+            self.total_count -= 1;
+            if evicted.is_failure {
+                self.failure_count -= 1;
+            } else {
+                self.success_count -= 1;
+            }
+            if evicted.is_slow {
+                self.slow_call_count -= 1;
+            }
+        }
+
+        self.count_window.push_back(outcome);
+        self.total_count += 1;
+        if outcome.is_failure {
+            self.failure_count += 1;
+        } else {
+            self.success_count += 1;
+        }
+        if outcome.is_slow {
+            self.slow_call_count += 1;
+        }
+    }
+
     /// Clean up old records from the time-based window.
     fn cleanup_old_records(&mut self, window_duration: Duration) {
         let now = Instant::now();
@@ -229,14 +272,20 @@ impl Circuit {
         // configured FailureModel; see ConsecutiveFailures.
         self.consecutive_failures = 0;
 
+        if self.state == CircuitState::HalfOpen {
+            self.half_open_successes += 1;
+        }
+
         // Update statistics based on window type
         match config.sliding_window_type {
             SlidingWindowType::CountBased => {
-                self.success_count += 1;
-                self.total_count += 1;
-                if is_slow {
-                    self.slow_call_count += 1;
-                }
+                self.push_count_outcome(
+                    config.sliding_window_size,
+                    CountOutcome {
+                        is_failure: false,
+                        is_slow,
+                    },
+                );
             }
             SlidingWindowType::TimeBased => {
                 if let Some(window_duration) = config.sliding_window_duration {
@@ -290,7 +339,7 @@ impl Circuit {
             match self.state {
                 CircuitState::HalfOpen => {
                     let success_count = match config.sliding_window_type {
-                        SlidingWindowType::CountBased => self.success_count,
+                        SlidingWindowType::CountBased => self.half_open_successes,
                         SlidingWindowType::TimeBased => self.time_based_stats().2,
                     };
                     if success_count >= config.permitted_calls_in_half_open {
@@ -322,11 +371,13 @@ impl Circuit {
         // Update statistics based on window type
         match config.sliding_window_type {
             SlidingWindowType::CountBased => {
-                self.failure_count += 1;
-                self.total_count += 1;
-                if is_slow {
-                    self.slow_call_count += 1;
-                }
+                self.push_count_outcome(
+                    config.sliding_window_size,
+                    CountOutcome {
+                        is_failure: true,
+                        is_slow,
+                    },
+                );
             }
             SlidingWindowType::TimeBased => {
                 if let Some(window_duration) = config.sliding_window_duration {
@@ -559,6 +610,8 @@ impl Circuit {
         self.failure_count = 0;
         self.total_count = 0;
         self.slow_call_count = 0;
+        self.count_window.clear();
+        self.half_open_successes = 0;
         self.call_records.clear();
         self.consecutive_failures = 0;
 

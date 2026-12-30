@@ -10,6 +10,7 @@
 //! - half_open.rs: P1 - Half-open state complexity
 //! - reset.rs: P1 - Reset functionality
 //! - edge_cases.rs: P2 - Event listeners, failure classifiers
+//! - regressions.rs: Regression tests for specific faults
 
 mod combinations;
 mod concurrency;
@@ -18,6 +19,7 @@ mod edge_cases;
 mod failure_model;
 mod half_open;
 mod integration;
+mod regressions;
 mod reset;
 mod thresholds;
 mod time_based;
