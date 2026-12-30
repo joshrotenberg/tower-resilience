@@ -682,6 +682,7 @@ fn notify_state_change(
             "to" => format!("{current:?}")
         )
         .increment(1);
+        gauge!("reconnect_state", "state" => format!("{previous:?}")).set(0.0);
         gauge!("reconnect_state", "state" => format!("{current:?}")).set(1.0);
     }
 
@@ -844,6 +845,74 @@ mod tests {
         assert!(
             transition_recorded,
             "expected a reconnect_transitions_total{{to=\"Connected\"}} entry"
+        );
+    }
+
+    #[test]
+    fn state_gauge_clears_previous_state_on_change() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        // Disconnected -> Reconnecting -> Disconnected -> Reconnecting -> Connected.
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let factory_calls = Arc::new(AtomicUsize::new(0));
+                let factory = service_fn(move |(): ()| {
+                    let attempt = factory_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    async move {
+                        if attempt < 2 {
+                            Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                "factory unavailable",
+                            ))
+                        } else {
+                            Ok(Connection { ready: false })
+                        }
+                    }
+                });
+
+                let config = ReconnectConfig::builder()
+                    .policy(ReconnectPolicy::fixed(Duration::from_millis(1)))
+                    .max_attempts(3)
+                    .build();
+                let mut service = ReconnectLayer::new(config).layer(factory);
+
+                service.ready().await.unwrap().call(()).await.unwrap();
+            });
+        });
+
+        let mut states: Vec<(String, f64)> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, _)| key.key().name() == "reconnect_state")
+            .map(|(key, _, _, value)| {
+                let state = key
+                    .key()
+                    .labels()
+                    .find(|label| label.key() == "state")
+                    .map(|label| label.value().to_string())
+                    .unwrap();
+                let DebugValue::Gauge(value) = value else {
+                    panic!("reconnect_state should be a gauge");
+                };
+                (state, value.into_inner())
+            })
+            .collect();
+        states.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            states,
+            vec![
+                ("Connected".to_string(), 1.0),
+                ("Disconnected".to_string(), 0.0),
+                ("Reconnecting".to_string(), 0.0),
+            ],
+            "only the current state may report 1"
         );
     }
 }
