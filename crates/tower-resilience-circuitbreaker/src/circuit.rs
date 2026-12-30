@@ -707,12 +707,16 @@ impl Circuit {
             )
             .increment(1);
 
-            gauge!("circuitbreaker_state", "circuitbreaker" => config.name.clone(), "state" => match state {
-                CircuitState::Closed => "Closed",
-                CircuitState::Open => "Open",
-                CircuitState::HalfOpen => "HalfOpen",
-            })
-            .set(1.0);
+            // Clear the gauge of the state being left so exactly one state
+            // reads 1 at a time.
+            for (gauge_state, value) in [(from_state, 0.0), (state, 1.0)] {
+                gauge!("circuitbreaker_state", "circuitbreaker" => config.name.clone(), "state" => match gauge_state {
+                    CircuitState::Closed => "Closed",
+                    CircuitState::Open => "Open",
+                    CircuitState::HalfOpen => "HalfOpen",
+                })
+                .set(value);
+            }
         }
 
         self.state = state;

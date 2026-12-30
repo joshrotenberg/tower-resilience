@@ -153,3 +153,62 @@ async fn circuitbreaker_state_transition_labels() {
     assert_metric_has_label("circuitbreaker_transitions_total", "from", "Closed");
     assert_metric_has_label("circuitbreaker_transitions_total", "to", "Open");
 }
+
+/// Value of the `circuitbreaker_state` gauge for one breaker and state.
+fn state_gauge(breaker: &str, state: &str) -> Option<f64> {
+    use metrics_util::debugging::DebugValue;
+
+    RECORDER
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .find_map(|(key, _, _, value)| {
+            let key = key.key();
+            let matches = key.name() == "circuitbreaker_state"
+                && key
+                    .labels()
+                    .any(|label| label.key() == "circuitbreaker" && label.value() == breaker)
+                && key
+                    .labels()
+                    .any(|label| label.key() == "state" && label.value() == state);
+            match value {
+                DebugValue::Gauge(value) if matches => Some(value.into_inner()),
+                _ => None,
+            }
+        })
+}
+
+/// Exactly one `circuitbreaker_state` gauge is 1 after each transition.
+#[tokio::test]
+#[serial]
+async fn circuitbreaker_state_gauge_is_cleared_on_transition() {
+    init_recorder();
+
+    let (layer, handle) = CircuitBreakerLayer::builder()
+        .name("gauge_cb")
+        .wait_duration_in_open(Duration::from_millis(30))
+        .permitted_calls_in_half_open(2)
+        .build_with_handle()
+        .unwrap();
+    let mut service = layer.layer(tower::service_fn(|_: u64| async {
+        Ok::<_, &'static str>("success")
+    }));
+
+    handle.force_open().await;
+    assert_eq!(state_gauge("gauge_cb", "Open"), Some(1.0));
+    assert_eq!(state_gauge("gauge_cb", "Closed"), Some(0.0));
+
+    // First of two probes: Open -> HalfOpen.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    service.ready().await.unwrap().call(1).await.unwrap();
+    assert_eq!(state_gauge("gauge_cb", "HalfOpen"), Some(1.0));
+    assert_eq!(state_gauge("gauge_cb", "Open"), Some(0.0));
+    assert_eq!(state_gauge("gauge_cb", "Closed"), Some(0.0));
+
+    // Second probe: HalfOpen -> Closed.
+    service.ready().await.unwrap().call(2).await.unwrap();
+    assert_eq!(state_gauge("gauge_cb", "Closed"), Some(1.0));
+    assert_eq!(state_gauge("gauge_cb", "HalfOpen"), Some(0.0));
+    assert_eq!(state_gauge("gauge_cb", "Open"), Some(0.0));
+}
